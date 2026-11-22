@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 engine-core = { path = "../engine-core" }
 engine-render = { path = "../engine-render" }
+engine-cad = { path = "../engine-cad" }
 wgpu.workspace = true
 winit.workspace = true
 glam.workspace = true
