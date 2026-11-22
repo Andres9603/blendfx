@@ -1,34 +1,42 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 
-/// Datos globales de cámara (@group(0) @binding(0)) compartidos entre Compute y Render
+/// Datos globales de cámara (@group(0) @binding(0))
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct CameraUniform {
-    pub view_proj: [[f32; 4]; 4],      // Offset 0   (64 bytes)
-    pub inv_view_proj: [[f32; 4]; 4],  // Offset 64  (64 bytes)
-    pub frustum_planes: [[f32; 4]; 6], // Offset 128 (96 bytes)
-    pub camera_pos: [f32; 3],          // Offset 224 (12 bytes)
-    pub z_near: f32,                   // Offset 236 (4 bytes)
-} // Total: 240 bytes (15 bloques exactos de 16 bytes)
-
+    pub view_proj: [[f32; 4]; 4],      // Offset 0   (64B)
+    pub inv_view_proj: [[f32; 4]; 4],  // Offset 64  (64B)
+    pub frustum_planes: [[f32; 4]; 6], // Offset 128 (96B)
+    pub camera_pos: [f32; 3],          // Offset 224 (12B)
+    pub z_near: f32,                   // Offset 236 (4B)
+}
 const _: () = assert!(std::mem::size_of::<CameraUniform>() == 240);
+
+/// Uniform dedicado al Compute Shader de Culling (compartido por Cámara Principal y 4 Cascadas CSM)
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct CullFrustumUniform {
+    pub frustum_planes: [[f32; 4]; 6], // Offset 0  (96B)
+    pub instance_count: u32,           // Offset 96 (4B)
+    pub _pad: [u32; 3],                // Offset 100 (12B) -> 112B (múltiplo de 16B)
+}
+const _: () = assert!(std::mem::size_of::<CullFrustumUniform>() == 112);
 
 /// Datos por instancia alineados a 16 bytes (std430 / WGSL storage layout)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct InstanceCullData {
-    pub model_matrix: [[f32; 4]; 4], // Offset 0   (64 bytes)
-    pub local_aabb_min: [f32; 3],    // Offset 64  (12 bytes)
-    pub index_count: u32,            // Offset 76  (4 bytes)  -> Bloque 16B completo (80)
-    pub local_aabb_max: [f32; 3],    // Offset 80  (12 bytes)
-    pub first_index: u32,            // Offset 92  (4 bytes)  -> Bloque 16B completo (96)
-    pub base_vertex: i32,            // Offset 96  (4 bytes)
-    pub material_id: u32,            // Offset 100 (4 bytes)
-    pub entity_id: u32,              // Offset 104 (4 bytes)
-    pub flags: u32,                  // Offset 108 (4 bytes)  -> Bloque 16B completo (112)
-} // Total: 112 bytes
-
+    pub model_matrix: [[f32; 4]; 4], // Offset 0   (64B)
+    pub local_aabb_min: [f32; 3],    // Offset 64  (12B)
+    pub index_count: u32,            // Offset 76  (4B)
+    pub local_aabb_max: [f32; 3],    // Offset 80  (12B)
+    pub first_index: u32,            // Offset 92  (4B)
+    pub base_vertex: i32,            // Offset 96  (4B)
+    pub material_id: u32,            // Offset 100 (4B)
+    pub entity_id: u32,              // Offset 104 (4B)
+    pub flags: u32,                  // Offset 108 (4B)
+}
 const _: () = assert!(std::mem::size_of::<InstanceCullData>() == 112);
 
 /// Estructura estándar de 20 bytes en hardware para multi_draw_indexed_indirect
@@ -40,8 +48,7 @@ pub struct DrawIndexedIndirectArgs {
     pub first_index: u32,
     pub base_vertex: i32,
     pub first_instance: u32,
-} // Total: 20 bytes
-
+}
 const _: () = assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
 
 pub struct Camera {
@@ -62,29 +69,38 @@ impl Camera {
         (view_proj, view_proj.inverse())
     }
 
-    /// Extracción de los 6 planos del Frustum en convención WebGPU/Vulkan (Z en [0, 1])
-    /// Ecuación del plano hacia adentro del frustum: dot(n, x) + d >= 0
+    fn normalize_plane(p: Vec4) -> [f32; 4] {
+        let len = Vec3::new(p.x, p.y, p.z).length();
+        if len < 1e-6 {
+            // Plano degenerado o en el infinito: siempre pasa la prueba de visibilidad (dot + 1 >= 0)
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            (p / len).to_array()
+        }
+    }
+
+    /// Extrae los 6 planos del Frustum en convención WebGPU/Vulkan (Z en [0, 1])
     pub fn extract_frustum_planes(vp: &Mat4) -> [[f32; 4]; 6] {
         let m = vp.transpose();
-        let r0 = m.x_axis;
-        let r1 = m.y_axis;
-        let r2 = m.z_axis;
-        let r3 = m.w_axis;
+        let (r0, r1, r2, r3) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis);
 
-        let raw_planes = [
-            r3 + r0, // Izquierdo (x >= -w)
-            r3 - r0, // Derecho   (x <= w)
-            r3 + r1, // Inferior  (y >= -w)
-            r3 - r1, // Superior  (y <= w)
-            r3 - r2, // Cercano Reverse-Z (z <= w)
-            r2,      // Lejano Reverse-Z  (z >= 0)
-        ];
+        [
+            Self::normalize_plane(r3 + r0), // 0: Izquierdo (x >= -w)
+            Self::normalize_plane(r3 - r0), // 1: Derecho   (x <= w)
+            Self::normalize_plane(r3 + r1), // 2: Inferior  (y >= -w)
+            Self::normalize_plane(r3 - r1), // 3: Superior  (y <= w)
+            Self::normalize_plane(r3 - r2), // 4: z <= w (Cercano en Reverse-Z / Lejano en Ortho CSM)
+            Self::normalize_plane(r2),      // 5: z >= 0 (Lejano infinito en Reverse-Z / Cercano en Ortho CSM)
+        ]
+    }
 
-        let mut planes = [[0.0; 4]; 6];
-        for (i, p) in raw_planes.iter().enumerate() {
-            let inv_len = 1.0 / Vec3::new(p.x, p.y, p.z).length().max(1e-7);
-            let n: Vec4 = *p * inv_len;
-            planes[i] = n.to_array();
+    /// Planos de culling para cascadas ortográficas CSM.
+    /// Si `unclipped_near` es true, desactiva el plano cercano (índice 5) para no descartar
+    /// objetos situados entre el sol y la cascada que sí deben proyectar sombra.
+    pub fn extract_csm_frustum_planes(light_vp: &Mat4, unclipped_near: bool) -> [[f32; 4]; 6] {
+        let mut planes = Self::extract_frustum_planes(light_vp);
+        if unclipped_near {
+            planes[5] = [0.0, 0.0, 0.0, 1.0];
         }
         planes
     }

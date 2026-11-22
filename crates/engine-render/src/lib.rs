@@ -1,4 +1,10 @@
+pub mod csm;
 pub mod edge_pass;
+pub mod gltf_loader;
+pub mod pbr;
+pub mod profiler;
+pub mod renderer;
+
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use engine_core::{DrawIndexedIndirectArgs, InstanceCullData};
@@ -22,6 +28,8 @@ pub struct GpuContext {
     pub queue: Queue,
     pub supports_indirect_count: bool,
     pub supports_bindless: bool,
+    pub supports_timestamp_query: bool,
+    pub supports_depth_clip_control: bool,
 }
 
 impl GpuContext {
@@ -32,7 +40,9 @@ impl GpuContext {
             | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
             | wgpu::Features::INDIRECT_FIRST_INSTANCE
             | wgpu::Features::TEXTURE_BINDING_ARRAY
-            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::DEPTH_CLIP_CONTROL;
 
         let required_features = supported & desired_features;
 
@@ -59,6 +69,9 @@ impl GpuContext {
                 wgpu::Features::TEXTURE_BINDING_ARRAY
                     | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING,
             ),
+            supports_timestamp_query: required_features.contains(wgpu::Features::TIMESTAMP_QUERY),
+            supports_depth_clip_control: required_features
+                .contains(wgpu::Features::DEPTH_CLIP_CONTROL),
             device,
             queue,
         })

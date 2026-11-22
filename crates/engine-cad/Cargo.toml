@@ -5,6 +5,13 @@ edition.workspace = true
 
 [dependencies]
 engine-core = { path = "../engine-core" }
-glam.workspace = true
-hecs.workspace = true
+engine-render = { path = "../engine-render" }
+engine-cad = { path = "../engine-cad" }
 wgpu.workspace = true
+winit.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+env_logger.workspace = true
+log.workspace = true
+anyhow.workspace = true

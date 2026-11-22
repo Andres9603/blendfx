@@ -28,6 +28,7 @@ log = "0.4"
 thiserror = "2.0"
 anyhow = "1.0"
 rkyv = "0.8"
+gltf = "1.4"
 
 [profile.dev]
 opt-level = 1 # Optimización básica en debug para que los cálculos matriciales no vayan lentos

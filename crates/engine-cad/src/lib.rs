@@ -94,46 +94,82 @@ pub struct CadCameraController {
 impl Default for CadCameraController {
     fn default() -> Self {
         Self {
-            yaw: -std::f32::consts::FRAC_PI_2,
-            pitch: 0.35,
+            yaw: std::f32::consts::FRAC_PI_2,
+            pitch: 0.38,
             distance: 120.0,
-            move_speed: 25.0,
-            sensitivity: 0.004,
+            move_speed: 35.0,
+            sensitivity: 0.0035,
         }
     }
 }
 
 impl CadCameraController {
-    /// Órbita alrededor del pivote (estilo Blender / SketchUp)
-    pub fn orbit(&mut self, camera: &mut Camera, delta_x: f32, delta_y: f32) {
-        self.yaw += delta_x * self.sensitivity;
-        self.pitch = (self.pitch + delta_y * self.sensitivity).clamp(-1.54, 1.54);
-
-        let dir = Vec3::new(
+    /// Vector unitario desde el pivote (target) hacia la posición de la cámara
+    fn offset_direction(&self) -> Vec3 {
+        Vec3::new(
             self.pitch.cos() * self.yaw.cos(),
             self.pitch.sin(),
             self.pitch.cos() * self.yaw.sin(),
-        );
-        camera.position = camera.target + dir * self.distance;
+        )
     }
 
-    /// Paneo lateral preciso sobre el plano de cámara
+    /// Sincroniza la posición inicial de la cámara con los ángulos del controlador
+    pub fn apply_to_camera(&self, camera: &mut Camera) {
+        camera.position = camera.target + self.offset_direction() * self.distance;
+    }
+
+    /// Órbita alrededor del pivote (Clic Medio — estilo Blender)
+    pub fn orbit(&mut self, camera: &mut Camera, delta_x: f32, delta_y: f32) {
+        self.yaw += delta_x * self.sensitivity;
+        self.pitch = (self.pitch + delta_y * self.sensitivity).clamp(-1.54, 1.54);
+        camera.position = camera.target + self.offset_direction() * self.distance;
+    }
+
+    /// Mirar alrededor en primera persona manteniendo la posición fija (Clic Derecho — estilo D5/Unreal)
+    pub fn look_around(&mut self, camera: &mut Camera, delta_x: f32, delta_y: f32) {
+        self.yaw += delta_x * self.sensitivity;
+        self.pitch = (self.pitch + delta_y * self.sensitivity).clamp(-1.54, 1.54);
+        camera.target = camera.position - self.offset_direction() * self.distance;
+    }
+
+    /// Paneo lateral sobre el plano de cámara (Shift + Clic Medio)
     pub fn pan(&mut self, camera: &mut Camera, delta_x: f32, delta_y: f32) {
         let forward = (camera.target - camera.position).normalize_or_zero();
         let right = forward.cross(camera.up).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
 
-        let pan_factor = self.distance * 0.0015;
+        let pan_factor = self.distance * 0.0012;
         let offset = (-right * delta_x + up * delta_y) * pan_factor;
         camera.position += offset;
         camera.target += offset;
     }
 
-    /// Vuelo en primera persona estilo D5/Unreal (WASD + Q/E)
-    pub fn fly(&mut self, camera: &mut Camera, forward_in: f32, right_in: f32, up_in: f32, dt: f32) {
+    /// Zoom proporcional a la distancia actual (Rueda del ratón)
+    pub fn zoom(&mut self, camera: &mut Camera, scroll_delta: f32) {
+        let zoom_step = self.distance * 0.12;
+        self.distance = (self.distance - scroll_delta * zoom_step).clamp(0.5, 2000.0);
+        camera.position = camera.target + self.offset_direction() * self.distance;
+    }
+
+    /// Vuelo en primera persona (WASD + Q/E + Shift para turbo)
+    pub fn fly(
+        &mut self,
+        camera: &mut Camera,
+        forward_in: f32,
+        right_in: f32,
+        up_in: f32,
+        boost: bool,
+        dt: f32,
+    ) {
         let forward = (camera.target - camera.position).normalize_or_zero();
         let right = forward.cross(camera.up).normalize_or_zero();
-        let velocity = (forward * forward_in + right * right_in + Vec3::Y * up_in) * self.move_speed * dt;
+        let speed = if boost {
+            self.move_speed * 3.0
+        } else {
+            self.move_speed
+        };
+        let velocity =
+            (forward * forward_in + right * right_in + Vec3::Y * up_in) * speed * dt;
         camera.position += velocity;
         camera.target += velocity;
     }
