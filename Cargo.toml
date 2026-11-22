@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engine-core",
+    "crates/engine-render",
+    "crates/engine-cad",
+    "crates/app-studio",
+    "crates/bridge-dcc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Andrés"]
+
+[workspace.dependencies]
+wgpu = "24.0"
+glam = { version = "0.29", features = ["bytemuck"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+winit = "0.30"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+hecs = "0.10"
+pollster = "0.4"
+env_logger = "0.11"
+log = "0.4"
+thiserror = "2.0"
+anyhow = "1.0"
+rkyv = "0.8"
+
+[profile.dev]
+opt-level = 1 # Optimización básica en debug para que los cálculos matriciales no vayan lentos
+
+[profile.dev.package."*"]
+opt-level = 3 # Compilar dependencias (wgpu, glam) al máximo rendimiento incluso en modo desarrollo

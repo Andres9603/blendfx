@@ -1,0 +1,9 @@
+[package]
+name = "engine-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+hecs.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "bridge-dcc"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "aether_bridge"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+engine-render = { path = "../engine-render" }
+bytemuck.workspace = true
+pyo3 = { version = "0.23", features = ["extension-module"] }
+numpy = "0.23"

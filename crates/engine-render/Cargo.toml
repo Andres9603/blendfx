@@ -1,0 +1,11 @@
+[package]
+name = "engine-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+wgpu.workspace = true
+bytemuck.workspace = true
+log.workspace = true
+anyhow.workspace = true

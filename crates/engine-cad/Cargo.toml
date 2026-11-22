@@ -1,0 +1,10 @@
+[package]
+name = "engine-cad"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+glam.workspace = true
+hecs.workspace = true
+wgpu.workspace = true
