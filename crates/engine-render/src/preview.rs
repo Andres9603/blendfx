@@ -1,4 +1,4 @@
-//! Previsualización explícita de un punto. Todas las llamadas corren en un worker.
+//! Ejecución explícita sobre posiciones en espacio local. Todas las llamadas corren en un worker.
 use crate::{GpuContext, budget::VramBudgeter};
 use anyhow::{Context, Result, ensure};
 use engine_wrangle::MAX_PARAMS;
@@ -21,8 +21,11 @@ struct Pipeline {
 
 // Incluye el margen del 25 % y hasta 16 escalares empaquetados.
 pub const PREVIEW_BUDGET: u64 = 160;
+pub const MESH_BUDGET: u64 = 96 << 20;
+pub const MAX_MESH_POINTS: usize = 1 << 20;
 
 pub struct PointPreview {
+    available_bytes: u64,
     budget: VramBudgeter,
     params: Option<wgpu::Buffer>,
     uploaded: [f32; MAX_PARAMS],
@@ -56,7 +59,7 @@ impl PointPreview {
         let sim = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("suax sim"),
             contents: bytemuck::bytes_of(&uniform),
-            usage: Usage::UNIFORM,
+            usage: Usage::UNIFORM | Usage::COPY_DST,
         });
         let point = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("suax pt.pos"),
@@ -71,6 +74,7 @@ impl PointPreview {
             mapped_at_creation: false,
         });
         Ok(Self {
+            available_bytes,
             budget,
             params: None,
             uploaded: [0.0; MAX_PARAMS],
@@ -79,6 +83,75 @@ impl PointPreview {
             point,
             staging,
             pipeline: None,
+        })
+    }
+
+    async fn ensure_capacity(&mut self, count: usize) -> Result<()> {
+        let device = &self.ctx.device;
+        let limits = device.limits();
+        ensure!(
+            (count as u32).div_ceil(64) <= limits.max_compute_workgroups_per_dimension,
+            "Demasiados grupos de trabajo para el adaptador"
+        );
+        let old_size = self.point.size();
+        let capacity = count.next_power_of_two() as u64;
+        if capacity * 16 <= old_size {
+            return Ok(());
+        }
+
+        let mut budget = VramBudgeter::new(self.available_bytes);
+        let limit = limits.max_buffer_size;
+        budget.reserve(1, self.sim.size(), limit)?;
+        if let Some(params) = &self.params {
+            budget.reserve(1, params.size(), limit)?;
+        }
+        let size = budget.reserve(
+            capacity,
+            16,
+            limit.min(u64::from(limits.max_storage_buffer_binding_size)),
+        )?;
+        budget.reserve(capacity, 16, limit)?;
+        // Durante el cambio breve de buffers deben caber también los dos anteriores.
+        let mut peak = budget;
+        peak.reserve(1, old_size, limit)?;
+        peak.reserve(1, old_size, limit)?;
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let point = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("suax mesh pt.pos"),
+            size,
+            usage: Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("suax mesh readback"),
+            size,
+            usage: Usage::COPY_DST | Usage::MAP_READ,
+            mapped_at_creation: false,
+        });
+        if let Some(error) = device.pop_error_scope().await {
+            anyhow::bail!("{error}");
+        }
+        if let Some(pipeline) = &mut self.pipeline {
+            pipeline.groups[1] = Self::position_group(device, &pipeline.compute, &point);
+        }
+        self.point = point;
+        self.staging = staging;
+        self.budget = budget;
+        Ok(())
+    }
+
+    fn position_group(
+        device: &wgpu::Device,
+        pipeline: &wgpu::ComputePipeline,
+        point: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("suax positions"),
+            layout: &pipeline.get_bind_group_layout(1),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: point.as_entire_binding(),
+            }],
         })
     }
 
@@ -136,22 +209,13 @@ impl PointPreview {
             });
         }
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let group = |idx, entries| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("suax point preview"),
-                layout: &compute.get_bind_group_layout(idx),
-                entries,
-            })
-        };
         let groups = [
-            group(0, &globals),
-            group(
-                1,
-                &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.point.as_entire_binding(),
-                }],
-            ),
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("suax globals"),
+                layout: &compute.get_bind_group_layout(0),
+                entries: &globals,
+            }),
+            Self::position_group(device, &compute, &self.point),
         ];
         if let Some(err) = device.pop_error_scope().await {
             anyhow::bail!("{err}");
@@ -179,6 +243,22 @@ impl PointPreview {
         xyz: [f32; 3],
         values: &[f32],
     ) -> Result<[f32; 3]> {
+        let mut point = [xyz];
+        self.run_points(kernel, &mut point, values).await?;
+        Ok(point[0])
+    }
+
+    pub async fn run_points(
+        &mut self,
+        kernel: &engine_wrangle::Kernel,
+        points: &mut [[f32; 3]],
+        values: &[f32],
+    ) -> Result<()> {
+        let count = points.len();
+        ensure!(
+            (1..=MAX_MESH_POINTS).contains(&count),
+            "La malla debe tener entre 1 y {MAX_MESH_POINTS} vértices"
+        );
         ensure!(
             values.len() == kernel.parameters.len(),
             "Número de parámetros incorrecto"
@@ -186,7 +266,11 @@ impl PointPreview {
         for (param, &value) in kernel.parameters.iter().zip(values) {
             ensure!(param.accepts(value), "Valor inválido para {}", param.name);
         }
-        ensure!(xyz.iter().all(|v| v.is_finite()), "Posición no finita");
+        ensure!(
+            points.iter().flatten().all(|v| v.is_finite()),
+            "Posición no finita"
+        );
+        self.ensure_capacity(count).await?;
         self.prepare(kernel).await?;
         let p = self
             .pipeline
@@ -206,9 +290,24 @@ impl PointPreview {
                 }
             }
         }
-        let packed = [xyz[0], xyz[1], xyz[2], 0.0];
+        let bytes = (count as u64) * 16;
+        {
+            let mut upload = ctx
+                .queue
+                .write_buffer_with(&self.point, 0, bytes.try_into()?)
+                .context("Fallo al reservar staging para posiciones")?;
+            for (dst, &[x, y, z]) in upload.chunks_exact_mut(16).zip(points.iter()) {
+                dst.copy_from_slice(bytemuck::bytes_of(&[x, y, z, 0.0]));
+            }
+        }
+        let uniform = SimUniform {
+            time: 0.,
+            dt: 0.,
+            frame: 0,
+            count: count as u32,
+        };
         ctx.queue
-            .write_buffer(&self.point, 0, bytemuck::bytes_of(&packed));
+            .write_buffer(&self.sim, 0, bytemuck::bytes_of(&uniform));
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -216,24 +315,29 @@ impl PointPreview {
             for (i, group) in p.groups.iter().enumerate() {
                 pass.set_bind_group(i as u32, group, &[]);
             }
-            pass.dispatch_workgroups(1, 1, 1);
+            pass.dispatch_workgroups((count as u32).div_ceil(64), 1, 1);
         }
-        encoder.copy_buffer_to_buffer(&self.point, 0, &self.staging, 0, 16);
+        encoder.copy_buffer_to_buffer(&self.point, 0, &self.staging, 0, bytes);
         let submission = ctx.queue.submit([encoder.finish()]);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let slice = self.staging.slice(..);
+        let slice = self.staging.slice(..bytes);
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
         ctx.device
             .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
         rx.recv()??;
-        let point: [f32; 4] = bytemuck::pod_read_unaligned(&slice.get_mapped_range());
+        {
+            let view = slice.get_mapped_range();
+            for (xyz, packed) in points.iter_mut().zip(view.chunks_exact(16)) {
+                *xyz = bytemuck::pod_read_unaligned(&packed[..12]);
+            }
+        }
         self.staging.unmap();
         ensure!(
-            point[..3].iter().all(|v| v.is_finite()),
+            points.iter().flatten().all(|v| v.is_finite()),
             "Resultado fuera del rango de float"
         );
-        Ok([point[0], point[1], point[2]])
+        Ok(())
     }
 }

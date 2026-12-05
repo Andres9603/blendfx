@@ -1,0 +1,116 @@
+"""Prueba de bake con una extensión instalada y un adaptador wgpu."""
+import importlib
+import time
+
+import bpy
+import numpy as np
+
+addon = importlib.import_module("bl_ext.user_default.blendfx")
+area = bpy.context.screen.areas[0]
+area.type = "NODE_EDITOR"
+with bpy.context.temp_override(area=area):
+    assert bpy.ops.blendfx.new_graph() == {"FINISHED"}
+    node = area.spaces.active.node_tree.nodes[0]
+
+
+def active(obj):
+    bpy.context.view_layer.objects.active = obj
+    bpy.context.view_layer.update()
+
+
+def start():
+    with bpy.context.temp_override(area=area, blendfx_node=node):
+        assert bpy.ops.blendfx.bake_mesh() == {"FINISHED"}
+
+
+def finish():
+    bpy.app.timers.unregister(addon._poll)
+    deadline = time.monotonic() + 60
+    while addon._poll() is not None:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def positions(mesh):
+    xyz = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", xyz)
+    return xyz.reshape(-1, 3)
+
+
+mesh = bpy.data.meshes.new("Entrada")
+mesh.from_pydata([(i, i % 3, i % 5) for i in range(65)], [(5, 6)], [(0, 1, 2, 3)])
+mesh.uv_layers.new(name="UV de prueba")
+mesh.materials.append(bpy.data.materials.new("Base"))
+obj = bpy.data.objects.new("Fuente", mesh)
+bpy.context.scene.collection.objects.link(obj)
+obj.material_slots[0].link = "OBJECT"
+obj.material_slots[0].material = bpy.data.materials.new("Objeto")
+obj.location = (3, 2, -1)
+obj.scale = (2, 3, 1)
+mod = obj.modifiers.new("Dos copias", "ARRAY")
+mod.count = 2
+active(obj)
+original = positions(mesh)
+evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+expected = positions(evaluated)
+assert len(expected) == 130
+counts = len(evaluated.edges), len(evaluated.polygons)
+before = set(bpy.data.objects.keys())
+start()
+# Cambiar la fuente tras lanzar el worker comprueba el aislamiento de la instantánea.
+mesh.vertices[0].co.x = -30
+finish()
+added = set(bpy.data.objects.keys()) - before
+assert len(added) == 1, node.message
+copy = bpy.data.objects[added.pop()]
+np.testing.assert_allclose(positions(copy.data), expected + (0, 1, 0))
+assert counts == (len(copy.data.edges), len(copy.data.polygons))
+assert "UV de prueba" in copy.data.uv_layers
+assert copy.data.materials[0] == obj.material_slots[0].material
+assert not copy.modifiers and copy.matrix_world == obj.matrix_world
+np.testing.assert_equal(positions(mesh)[1:], original[1:])
+assert mesh.vertices[0].co.x == -30 and node.controls["altura"]["value"] == 1
+
+# Error en el compilador y cancelación antes de publicar: no dejan objetos ni mallas huérfanas.
+baseline = len(bpy.data.objects), len(bpy.data.meshes)
+node.source.from_string("pt.pos = vec3(unknown)")
+start()
+finish()
+assert "línea 1" in node.message, node.message
+assert (len(bpy.data.objects), len(bpy.data.meshes)) == baseline
+node.source.from_string("pt.pos += vec3(0, pt.pos.x, 0)")
+start()
+addon._reset_job()
+assert (len(bpy.data.objects), len(bpy.data.meshes)) == baseline
+assert not bpy.app.timers.is_registered(addon._poll)
+
+# Un millón de vértices con resultados comprobados en todo el dominio.
+count = 1_000_003
+large = bpy.data.meshes.new("Un millón")
+large.vertices.add(count)
+input_xyz = np.arange(count * 3, dtype=np.float32).reshape(count, 3)
+large.vertices.foreach_set("co", input_xyz.ravel())
+large.update()
+cloud = bpy.data.objects.new("Nube", large)
+bpy.context.scene.collection.objects.link(cloud)
+# Compartir el pipeline con una ejecución de un punto fuerza a renovar el bind group
+# de posiciones cuando crece el buffer, sin cambiar el script.
+with bpy.context.temp_override(area=area, blendfx_node=node):
+    assert bpy.ops.blendfx.preview_point() == {"FINISHED"}
+finish()
+assert not node.use_custom_color, node.message
+active(cloud)
+start()
+finish()
+output = bpy.data.objects.get("Nube · blendfx")
+assert output, node.message
+expected_xyz = input_xyz.copy()
+expected_xyz[:, 1] += input_xyz[:, 0]
+np.testing.assert_array_equal(positions(output.data), expected_xyz)
+np.testing.assert_array_equal(positions(large), input_xyz)
+node.point = (3, 5, 8)
+with bpy.context.temp_override(area=area, blendfx_node=node):
+    assert bpy.ops.blendfx.preview_point() == {"FINISHED"}
+finish()
+assert tuple(node.result) == (3, 8, 8), node.message
+print("blendfx OK: 130 vértices evaluados, atributos, material, transformación, recuperación y 1.000.003 vértices")

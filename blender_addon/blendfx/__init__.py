@@ -68,6 +68,10 @@ class SuaxPoint(bpy.types.Node):
         row.enabled = _pending is None and self.source is not None
         row.context_pointer_set("blendfx_node", self)
         row.operator("blendfx.preview_point")
+        bake = layout.row()
+        bake.enabled = row.enabled and _can_bake(context)
+        bake.context_pointer_set("blendfx_node", self)
+        bake.operator("blendfx.bake_mesh")
         if self.has_result:
             layout.label(text="Resultado: " + ", ".join(f"{v:.5g}" for v in self.result))
         if self.message:
@@ -78,30 +82,151 @@ _pending = None
 _engine = None
 
 
+def _can_bake(context):
+    obj = context.active_object
+    return obj is not None and obj.type == "MESH" and obj.mode == "OBJECT"
+
+
+class MeshBake:
+    """Instantánea evaluada. Solo el hilo de Blender toca los datablocks."""
+
+    def __init__(self, context, max_points):
+        depsgraph = context.evaluated_depsgraph_get()
+        obj = context.active_object.evaluated_get(depsgraph)
+        count = len(obj.data.vertices)
+        if not 1 <= count <= max_points:
+            raise ValueError(f"La malla evaluada debe tener entre 1 y {max_points} vértices")
+        self.ready = False
+        self.name = context.active_object.name + " · blendfx"
+        self.matrix = obj.matrix_world.copy()
+        self.collection = context.scene.collection
+        self.mesh = bpy.data.meshes.new_from_object(obj, preserve_all_data_layers=True, depsgraph=depsgraph)
+        try:
+            # Las asignaciones de material a nivel de objeto también pasan a la copia estática.
+            for i, slot in enumerate(obj.material_slots):
+                if slot.link == "OBJECT":
+                    self.mesh.materials[i] = slot.material.original if slot.material else None
+        except Exception:
+            self.discard()
+            raise
+
+    def coordinates(self):
+        import numpy as np
+        xyz = np.empty(3 * len(self.mesh.vertices), dtype=np.float32)
+        self.mesh.vertices.foreach_get("co", xyz)
+        return xyz
+
+    def discard(self):
+        try:
+            if self.mesh is not None and self.mesh.users == 0:
+                bpy.data.meshes.remove(self.mesh)
+        except ReferenceError:
+            pass
+        self.mesh = None
+
+    def publish(self):
+        obj = bpy.data.objects.new(self.name, self.mesh)
+        try:
+            obj.matrix_world = self.matrix
+            self.collection.objects.link(obj)
+        except Exception:
+            bpy.data.objects.remove(obj, do_unlink=True)
+            raise
+        self.mesh = None
+        return obj.name
+
+
+class CommitMesh(bpy.types.Operator):
+    bl_idname = "blendfx.commit_mesh"
+    bl_label = "Crear malla blendfx"
+    bl_options = {"INTERNAL", "UNDO"}
+
+    def execute(self, context):
+        if _pending is None or _pending[3] is None or not _pending[3].ready:
+            return {"CANCELLED"}
+        node, _, _, bake = _pending
+        name = bake.publish()
+        node.message = f"Copia creada: {name}"
+        return {"FINISHED"}
+
+
 def _poll():
     global _pending
-    node, job, digest = _pending
+    node, job, digest, bake = _pending
+    finished = True
     try:
-        result = job.poll()
+        result = job.poll_mesh() if bake else job.poll()
         if result is None:
+            finished = False
             return 0.05
         _sync_controls(node, job.parameters())
         node.schema_hash = digest
-        node.result = result
-        node.has_result = True
-        node.message = ""
+        if bake:
+            bake.mesh.vertices.foreach_set("co", result)
+            bake.mesh.update()
+            bake.ready = True
+            if bpy.ops.blendfx.commit_mesh() != {"FINISHED"}:
+                raise RuntimeError("No se pudo enlazar la copia en la escena")
+        else:
+            node.result = result
+            node.has_result = True
+            node.message = ""
         node.use_custom_color = False
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, MemoryError, ReferenceError, TypeError) as exc:
         try:
             node.message = str(exc)
             node.use_custom_color = True
             node.color = (0.55, 0.08, 0.05)
         except ReferenceError:
             pass
-    except ReferenceError:
-        pass  # El usuario borró el nodo o deshizo la operación.
-    _pending = None
+    finally:
+        # Un trabajo en curso conserva su instantánea hasta el siguiente tick.
+        if finished:
+            if bake:
+                bake.discard()
+            _pending = None
     return None
+
+
+def _start_job(operator, context, mesh=False):
+    global _pending, _engine
+    node = getattr(context, "blendfx_node", None)
+    if _pending is not None or not isinstance(node, SuaxPoint) or node.source is None:
+        return {"CANCELLED"}
+    bake = None
+    try:
+        from . import blendfx_bridge
+        lines = node.source.lines
+        if len(lines) > 4097:
+            raise ValueError("suax admite hasta 4096 bytes")
+        size = len(lines) - 1
+        for line in lines:
+            size += len(line.body.encode("utf-8"))
+            if size > 4096:
+                raise ValueError("suax admite hasta 4096 bytes")
+        if _engine is None:
+            _engine = blendfx_bridge.PreviewEngine()
+        source = node.source.as_string()
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        edits = {c.name: c["value"] for c in node.controls if c["value"] != c.initial}
+        changed = digest != node.schema_hash
+        if mesh:
+            if not _can_bake(context):
+                raise ValueError("Selecciona una malla en modo Objeto")
+            bake = MeshBake(context, blendfx_bridge.MAX_MESH_POINTS)
+            job = _engine.start_mesh(source, bake.coordinates(), edits, changed)
+        else:
+            job = _engine.start_preview(source, tuple(node.point), edits, changed)
+    except (ImportError, OSError, ValueError, RuntimeError, TypeError, MemoryError) as exc:
+        if bake:
+            bake.discard()
+        node.message = str(exc)
+        operator.report({"ERROR"}, node.message)
+        return {"CANCELLED"}
+    node.message = "Calculando…"
+    _pending = node, job, digest, bake
+    bpy.app.timers.register(_poll, first_interval=0.05)
+    return {"FINISHED"}
 
 
 class PreviewPoint(bpy.types.Operator):
@@ -109,35 +234,16 @@ class PreviewPoint(bpy.types.Operator):
     bl_label = "Probar punto"
 
     def execute(self, context):
-        global _pending, _engine
-        node = getattr(context, "blendfx_node", None)
-        if _pending is not None or not isinstance(node, SuaxPoint) or node.source is None:
-            return {"CANCELLED"}
-        try:
-            from . import blendfx_bridge
-            # Evita copiar un datablock arbitrariamente grande en el hilo de Blender.
-            lines = node.source.lines
-            if len(lines) > 4097:
-                raise ValueError("suax admite hasta 4096 bytes")
-            size = len(lines) - 1
-            for line in lines:
-                size += len(line.body.encode("utf-8"))
-                if size > 4096:
-                    raise ValueError("suax admite hasta 4096 bytes")
-            if _engine is None:
-                _engine = blendfx_bridge.PreviewEngine()
-            source = node.source.as_string()
-            digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
-            edits = {c.name: c["value"] for c in node.controls if c["value"] != c.initial}
-            job = _engine.start_preview(source, tuple(node.point), edits, digest != node.schema_hash)
-        except (ImportError, OSError, ValueError, RuntimeError) as exc:
-            node.message = str(exc)
-            self.report({"ERROR"}, node.message)
-            return {"CANCELLED"}
-        node.message = "Calculando…"
-        _pending = node, job, digest
-        bpy.app.timers.register(_poll, first_interval=0.05)
-        return {"FINISHED"}
+        return _start_job(self, context)
+
+
+class BakeMesh(bpy.types.Operator):
+    bl_idname = "blendfx.bake_mesh"
+    bl_label = "Crear copia de la malla activa"
+    bl_description = "Ejecutar suax en cada vértice de la malla evaluada y crear un objeto"
+
+    def execute(self, context):
+        return _start_job(self, context, mesh=True)
 
 
 def _add_menu(self, context):
@@ -170,7 +276,7 @@ def _draw_header(self, context):
         self.layout.template_ID(context.space_data, "node_tree", new="blendfx.new_graph")
 
 
-_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, NewGraph)
+_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, BakeMesh, CommitMesh, NewGraph)
 
 
 @bpy.app.handlers.persistent
@@ -179,20 +285,24 @@ def _reset_job(_unused=None):
     _engine = None
     if bpy.app.timers.is_registered(_poll):
         bpy.app.timers.unregister(_poll)
+    if _pending is not None and _pending[3] is not None:
+        _pending[3].discard()
     _pending = None
 
 
 def register():
     for cls in _classes:
         bpy.utils.register_class(cls)
-    bpy.app.handlers.load_pre.append(_reset_job)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.append(_reset_job)
     bpy.types.NODE_MT_add.append(_add_menu)
     bpy.types.NODE_HT_header.append(_draw_header)
 
 
 def unregister():
     _reset_job()
-    bpy.app.handlers.load_pre.remove(_reset_job)
+    for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.remove(_reset_job)
     bpy.types.NODE_HT_header.remove(_draw_header)
     bpy.types.NODE_MT_add.remove(_add_menu)
     for cls in reversed(_classes):

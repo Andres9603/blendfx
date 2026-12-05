@@ -1,6 +1,7 @@
 //! Presupuesto de un conjunto de buffers que comparten vida útil.
 use anyhow::{Result, ensure};
 
+#[derive(Clone, Copy)]
 pub struct VramBudgeter {
     remaining: u64,
 }

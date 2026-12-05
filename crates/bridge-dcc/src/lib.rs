@@ -99,6 +99,7 @@ mod preview;
 
 #[pymodule]
 fn blendfx_bridge(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("MAX_MESH_POINTS", engine_render::preview::MAX_MESH_POINTS)?;
     module.add_class::<preview::PreviewEngine>()?;
     module.add_class::<preview::PreviewJob>()
 }

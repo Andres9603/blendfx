@@ -154,6 +154,18 @@ impl Parser<'_> {
         reads_params: &mut bool,
     ) -> Result<String, Diagnostic> {
         let sign = if self.take(Token::Minus) { "-" } else { "" };
+        if self.take(Token::Pt) {
+            self.expect(Token::Dot, "se esperaba pt.pos")?;
+            self.expect(Token::Pos, "solo se admite pt.pos")?;
+            self.expect(Token::Dot, "se esperaba una componente .x, .y o .z")?;
+            let axis = self.lexer.slice();
+            if self.token != Some(Ok(Token::Ident)) || !matches!(axis, "x" | "y" | "z") {
+                return Err(self.error("componente de posición inválida"));
+            }
+            let expression = format!("{sign}pos.{axis}");
+            self.advance();
+            return Ok(expression);
+        }
         if self.token == Some(Ok(Token::Ident)) {
             let name = self.lexer.slice();
             let slot = params
@@ -165,7 +177,7 @@ impl Parser<'_> {
             return Ok(format!("{sign}user.p{slot}"));
         }
         if self.token != Some(Ok(Token::Number)) {
-            return Err(self.error("se esperaba un número o un parámetro float"));
+            return Err(self.error("se esperaba un número, parámetro o componente de pt.pos"));
         }
         Ok(format!("{sign}{:?}", self.number()?))
     }
