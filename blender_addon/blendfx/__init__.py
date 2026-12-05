@@ -182,12 +182,13 @@ class AnimationBake(MeshBake):
         self.action = None
 
     def start(self):
-        self.base = self.coordinates()
+        from . import blendfx_bridge
+        self.base = blendfx_bridge.AnimationInput(self.coordinates())
         return self.start_sample()
 
     def start_sample(self):
         timeline = (self.frame * self.dt, self.dt, max(0, self.frame))
-        return _engine.start_mesh(self.source, self.base, self.edits, self.changed, timeline)
+        return _engine.start_animation_sample(self.source, self.base, self.edits, self.changed, timeline)
 
     def store_sample(self, result):
         obj = self.staging_object()

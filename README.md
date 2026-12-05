@@ -4,7 +4,7 @@ Addon de Blender con un motor Rust/wgpu y **suax**, un lenguaje de kernels para 
 
 ## Instalar en Windows x64
 
-En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.7.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
+En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.7.1-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
 
 ## Probar el primer nodo
 
@@ -121,6 +121,8 @@ blender -b --python-exit-code 1 --python tests/blender_noise.py
 ## Memoria y ejecución
 
 Rust compila y ejecuta en un worker. Un timer de Blender recoge el resultado en el hilo principal. La vista previa reutiliza dispositivo, buffers y pipeline para el mismo WGSL. Al ajustar un control, el motor reutiliza el script compilado y actualiza los escalares modificados en escrituras de 4 bytes. El kernel enlaza `UserParams` en el grupo 0, binding 1, cuando lee un parámetro. Usa un uniforme de simulación y un buffer de posición, verifica el índice y escribe la posición una vez. El lenguaje de esta entrega admite hasta 4096 bytes y 64 sentencias de coste fijo.
+
+La copia animada valida y empaqueta las posiciones de origen una vez. El motor conserva una sola base de animación en la GPU y la copia al buffer de trabajo antes de cada fotograma. La escena recibe las coordenadas calculadas para cada clave de forma. La base ocupa 16 bytes por vértice dentro del presupuesto de 96 MiB y se descarta al procesar otra malla.
 
 El presupuesto comprueba productos, límites del dispositivo y consumo acumulado antes de asignar los buffers de datos. La vista previa reserva 48 bytes para simulación, posición y lectura. Al usar parámetros por primera vez reserva otros 64 bytes para el uniforme. El ejemplo nativo de un punto tiene un presupuesto de 160 bytes. El addon comparte esos recursos con el bake bajo un presupuesto de 96 MiB. Sus dos buffers de posiciones crecen a la siguiente potencia de dos bajo demanda, hasta 16 MiB cada uno, y se reutilizan entre ejecuciones. Los megabuffers del visor tienen un presupuesto separado de 256 MiB. Son presupuestos lógicos de esos conjuntos de buffers. Medir la VRAM libre del sistema y contabilizar texturas, recursos internos del driver y solvers queda pendiente.
 

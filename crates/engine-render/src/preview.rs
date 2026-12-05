@@ -2,6 +2,7 @@
 use crate::{GpuContext, budget::VramBudgeter};
 use anyhow::{Context, Result, ensure};
 use engine_wrangle::MAX_PARAMS;
+use std::sync::{Arc, Weak};
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 #[derive(Clone, Copy, Default)]
@@ -31,6 +32,33 @@ pub const PREVIEW_BUDGET: u64 = 160;
 pub const MESH_BUDGET: u64 = 96 << 20;
 pub const MAX_MESH_POINTS: usize = 1 << 20;
 
+/// Instantánea inmutable, ya empaquetada con el stride del shader.
+pub struct AnimationMesh(Vec<[f32; 4]>);
+
+impl AnimationMesh {
+    pub fn new(points: &[[f32; 3]]) -> Result<Self> {
+        ensure!(
+            (1..=MAX_MESH_POINTS).contains(&points.len()),
+            "Tamaño de malla inválido"
+        );
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(points.len())?;
+        for &[x, y, z] in points {
+            ensure!(
+                x.is_finite() && y.is_finite() && z.is_finite(),
+                "Posición no finita"
+            );
+            packed.push([x, y, z, 0.0]);
+        }
+        Ok(Self(packed))
+    }
+}
+
+enum Positions<'a> {
+    InPlace(&'a mut [[f32; 3]]),
+    Animation(&'a Arc<AnimationMesh>, &'a mut Vec<[f32; 3]>),
+}
+
 pub struct PointPreview {
     available_bytes: u64,
     budget: VramBudgeter,
@@ -40,6 +68,7 @@ pub struct PointPreview {
     sim: wgpu::Buffer,
     point: wgpu::Buffer,
     staging: wgpu::Buffer,
+    animation_base: Option<(Weak<AnimationMesh>, wgpu::Buffer)>,
     pipeline: Option<Pipeline>,
 }
 
@@ -89,6 +118,7 @@ impl PointPreview {
             sim,
             point,
             staging,
+            animation_base: None,
             pipeline: None,
         })
     }
@@ -272,11 +302,83 @@ impl PointPreview {
         values: &[f32],
         clock: SimulationTime,
     ) -> Result<()> {
+        self.dispatch(kernel, Positions::InPlace(points), values, clock)
+            .await
+    }
+
+    pub async fn run_animation_at(
+        &mut self,
+        kernel: &engine_wrangle::Kernel,
+        mesh: &Arc<AnimationMesh>,
+        values: &[f32],
+        clock: SimulationTime,
+    ) -> Result<Vec<[f32; 3]>> {
+        let mut result = Vec::new();
+        result.try_reserve_exact(mesh.0.len())?;
+        self.dispatch(
+            kernel,
+            Positions::Animation(mesh, &mut result),
+            values,
+            clock,
+        )
+        .await?;
+        Ok(result)
+    }
+
+    async fn upload_positions(&mut self, positions: &Positions<'_>, bytes: u64) -> Result<()> {
+        let ctx = &self.ctx;
+        if let Positions::InPlace(points) = positions {
+            let mut upload = ctx
+                .queue
+                .write_buffer_with(&self.point, 0, bytes.try_into()?)
+                .context("Fallo al reservar staging para posiciones")?;
+            for (dst, &[x, y, z]) in upload.chunks_exact_mut(16).zip(points.iter()) {
+                dst.copy_from_slice(bytemuck::bytes_of(&[x, y, z, 0.0]));
+            }
+        } else if let Positions::Animation(mesh, _) = positions {
+            if self.animation_base.is_some() {
+                return Ok(());
+            }
+            // El presupuesto permanente cubre los buffers de trabajo. La
+            // base se contabiliza aparte para no cobrarla en cada muestra.
+            let mut peak = self.budget;
+            peak.reserve(1, bytes, ctx.device.limits().max_buffer_size)?;
+            ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("suax animation base"),
+                size: bytes,
+                usage: Usage::COPY_SRC | Usage::COPY_DST,
+                mapped_at_creation: false,
+            });
+            if let Some(error) = ctx.device.pop_error_scope().await {
+                anyhow::bail!("{error}");
+            }
+            let mut upload = ctx
+                .queue
+                .write_buffer_with(&buffer, 0, bytes.try_into()?)
+                .context("Fallo al subir la base de animación")?;
+            upload.copy_from_slice(bytemuck::cast_slice(&mesh.0));
+            drop(upload);
+            self.animation_base = Some((Arc::downgrade(mesh), buffer));
+        }
+        Ok(())
+    }
+
+    async fn dispatch(
+        &mut self,
+        kernel: &engine_wrangle::Kernel,
+        positions: Positions<'_>,
+        values: &[f32],
+        clock: SimulationTime,
+    ) -> Result<()> {
         ensure!(
             clock.time.is_finite() && clock.dt.is_finite() && clock.dt >= 0.0,
             "Tiempo de simulación inválido"
         );
-        let count = points.len();
+        let count = match &positions {
+            Positions::InPlace(points) => points.len(),
+            Positions::Animation(mesh, _) => mesh.0.len(),
+        };
         ensure!(
             (1..=MAX_MESH_POINTS).contains(&count),
             "La malla debe tener entre 1 y {MAX_MESH_POINTS} vértices"
@@ -288,12 +390,23 @@ impl PointPreview {
         for (param, &value) in kernel.parameters.iter().zip(values) {
             ensure!(param.accepts(value), "Valor inválido para {}", param.name);
         }
-        ensure!(
-            points.iter().flatten().all(|v| v.is_finite()),
-            "Posición no finita"
-        );
+        if let Positions::InPlace(points) = &positions {
+            ensure!(
+                points.iter().flatten().all(|v| v.is_finite()),
+                "Posición no finita"
+            );
+        }
+        // La misma instantánea tiene el mismo tamaño. Para otra malla liberamos
+        // la base antes de crecer los buffers o reservar un uniforme nuevo.
+        let reuse = matches!((&positions, &self.animation_base),
+            (Positions::Animation(mesh, _), Some((owner, _))) if std::ptr::eq(owner.as_ptr(), Arc::as_ptr(mesh)));
+        if !reuse || (kernel.reads_params && self.params.is_none()) {
+            self.animation_base = None;
+        }
         self.ensure_capacity(count).await?;
         self.prepare(kernel).await?;
+        let bytes = (count as u64) * 16;
+        self.upload_positions(&positions, bytes).await?;
         let p = self
             .pipeline
             .as_ref()
@@ -312,16 +425,6 @@ impl PointPreview {
                 }
             }
         }
-        let bytes = (count as u64) * 16;
-        {
-            let mut upload = ctx
-                .queue
-                .write_buffer_with(&self.point, 0, bytes.try_into()?)
-                .context("Fallo al reservar staging para posiciones")?;
-            for (dst, &[x, y, z]) in upload.chunks_exact_mut(16).zip(points.iter()) {
-                dst.copy_from_slice(bytemuck::bytes_of(&[x, y, z, 0.0]));
-            }
-        }
         let uniform = SimUniform {
             time: clock.time,
             dt: clock.dt,
@@ -331,6 +434,9 @@ impl PointPreview {
         ctx.queue
             .write_buffer(&self.sim, 0, bytemuck::bytes_of(&uniform));
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        if let Some((_, base)) = &self.animation_base {
+            encoder.copy_buffer_to_buffer(base, 0, &self.point, 0, bytes);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&p.compute);
@@ -349,17 +455,27 @@ impl PointPreview {
         ctx.device
             .poll(wgpu::Maintain::WaitForSubmissionIndex(submission));
         rx.recv()??;
-        {
+        let finite = {
             let view = slice.get_mapped_range();
-            for (xyz, packed) in points.iter_mut().zip(view.chunks_exact(16)) {
-                *xyz = bytemuck::pod_read_unaligned(&packed[..12]);
-            }
-        }
+            let decoded = view
+                .chunks_exact(16)
+                .map(|p| bytemuck::pod_read_unaligned::<[f32; 3]>(&p[..12]));
+            let result: &[[f32; 3]] = match positions {
+                Positions::InPlace(points) => {
+                    for (xyz, value) in points.iter_mut().zip(decoded) {
+                        *xyz = value;
+                    }
+                    points
+                }
+                Positions::Animation(_, out) => {
+                    out.extend(decoded);
+                    out
+                }
+            };
+            result.iter().flatten().all(|v| v.is_finite())
+        };
         self.staging.unmap();
-        ensure!(
-            points.iter().flatten().all(|v| v.is_finite()),
-            "Resultado fuera del rango de float"
-        );
+        ensure!(finite, "Resultado fuera del rango de float");
         Ok(())
     }
 }

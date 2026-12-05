@@ -1,4 +1,6 @@
-use engine_render::preview::{MAX_MESH_POINTS, MESH_BUDGET, PointPreview, SimulationTime};
+use engine_render::preview::{
+    AnimationMesh, MAX_MESH_POINTS, MESH_BUDGET, PointPreview, SimulationTime,
+};
 use engine_wrangle::{Kernel, MAX_PARAMS, compile};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::types::PyDict;
@@ -23,6 +25,40 @@ struct EngineState {
 
 type Control = (String, f32, Option<(f32, f32)>, f32);
 type Outcome = Result<(Vec<[f32; 3]>, Vec<Control>), String>;
+
+fn mesh_points<'a>(coordinates: &'a PyReadonlyArray1<'_, f32>) -> PyResult<&'a [[f32; 3]]> {
+    let flat = coordinates.as_slice()?;
+    if flat.is_empty() || flat.len() > MAX_MESH_POINTS * 3 || flat.len() % 3 != 0 {
+        return Err(PyRuntimeError::new_err(
+            "Tamaño de coordenadas de malla inválido",
+        ));
+    }
+    Ok(bytemuck::cast_slice(flat))
+}
+
+#[pyclass(frozen)]
+pub struct AnimationInput {
+    mesh: Arc<AnimationMesh>,
+}
+
+#[pymethods]
+impl AnimationInput {
+    #[new]
+    fn new(coordinates: PyReadonlyArray1<'_, f32>) -> PyResult<Self> {
+        firewall(|| {
+            let mesh = AnimationMesh::new(mesh_points(&coordinates)?)
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            Ok(Self {
+                mesh: Arc::new(mesh),
+            })
+        })
+    }
+}
+
+enum JobInput {
+    Points(Vec<[f32; 3]>),
+    Animation(Arc<AnimationMesh>),
+}
 
 fn firewall<T>(f: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
     catch_unwind(AssertUnwindSafe(f))
@@ -100,7 +136,15 @@ impl PreviewEngine {
         schema_changed: bool,
         timeline: Option<(f32, f32, u32)>,
     ) -> PyResult<PreviewJob> {
-        firewall(|| self.spawn(source, vec![point], overrides, schema_changed, timeline))
+        firewall(|| {
+            self.spawn(
+                source,
+                JobInput::Points(vec![point]),
+                overrides,
+                schema_changed,
+                timeline,
+            )
+        })
     }
 
     #[pyo3(signature = (source, coordinates, overrides=None, schema_changed=false, timeline=None))]
@@ -113,15 +157,34 @@ impl PreviewEngine {
         timeline: Option<(f32, f32, u32)>,
     ) -> PyResult<PreviewJob> {
         firewall(|| {
-            let flat = coordinates.as_slice()?;
-            if flat.is_empty() || flat.len() > MAX_MESH_POINTS * 3 || flat.len() % 3 != 0 {
-                return Err(PyRuntimeError::new_err(
-                    "Tamaño de coordenadas de malla inválido",
-                ));
-            }
-            // Instantánea propiedad de Rust antes de salir del hilo de Blender.
-            let points = bytemuck::cast_slice::<f32, [f32; 3]>(flat).to_vec();
-            self.spawn(source, points, overrides, schema_changed, timeline)
+            let points = mesh_points(&coordinates)?.to_vec();
+            self.spawn(
+                source,
+                JobInput::Points(points),
+                overrides,
+                schema_changed,
+                timeline,
+            )
+        })
+    }
+
+    #[pyo3(signature = (source, base, overrides=None, schema_changed=false, timeline=None))]
+    fn start_animation_sample(
+        &self,
+        source: &str,
+        base: &AnimationInput,
+        overrides: Option<&Bound<'_, PyDict>>,
+        schema_changed: bool,
+        timeline: Option<(f32, f32, u32)>,
+    ) -> PyResult<PreviewJob> {
+        firewall(|| {
+            self.spawn(
+                source,
+                JobInput::Animation(Arc::clone(&base.mesh)),
+                overrides,
+                schema_changed,
+                timeline,
+            )
         })
     }
 }
@@ -130,7 +193,7 @@ impl PreviewEngine {
     fn spawn(
         &self,
         source: &str,
-        mut points: Vec<[f32; 3]>,
+        input: JobInput,
         overrides: Option<&Bound<'_, PyDict>>,
         schema_changed: bool,
         timeline: Option<(f32, f32, u32)>,
@@ -176,14 +239,22 @@ impl PreviewEngine {
                         _ => return Err(format!("Valor o nombre inválido para {name}")),
                     }
                 }
-                pollster::block_on(async {
+                let points = pollster::block_on(async {
                     if gpu.is_none() {
                         *gpu = Some(PointPreview::new(MESH_BUDGET).await?);
                     }
-                    gpu.as_mut()
-                        .unwrap()
-                        .run_points_at(kernel, &mut points, &values, clock)
-                        .await
+                    let engine = gpu.as_mut().unwrap();
+                    match input {
+                        JobInput::Points(mut points) => {
+                            engine
+                                .run_points_at(kernel, &mut points, &values, clock)
+                                .await?;
+                            Ok(points)
+                        }
+                        JobInput::Animation(mesh) => {
+                            engine.run_animation_at(kernel, &mesh, &values, clock).await
+                        }
+                    }
                 })
                 .map_err(|e| e.to_string())?;
                 let controls = kernel
