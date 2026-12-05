@@ -4,7 +4,7 @@ Addon de Blender con un motor Rust/wgpu y **suax**, un lenguaje de kernels para 
 
 ## Instalar en Windows x64
 
-En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.5.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
+En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.6.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
 
 ## Probar el primer nodo
 
@@ -65,7 +65,19 @@ Los componentes de `vec3` admiten las operaciones escalares `+`, `-`, `*` y `/`,
 | `sim.index` | Índice del vértice en la malla evaluada, empezando en 0. En **Probar punto** vale 0. |
 | `sim.count` | Cantidad de vértices evaluados. En **Probar punto** vale 1. |
 
-Las expresiones escalares del nodo convierten los tres enteros a `float` al usarlos en cálculos. Los cambios de fotograma reutilizan el mismo shader. El nodo toma una muestra cuando pulsas uno de los dos botones de ejecución.
+Las expresiones escalares del nodo convierten los tres enteros a `float` al usarlos en cálculos. Los cambios de fotograma reutilizan el mismo shader.
+
+## Reproducir la onda en la línea de tiempo
+
+Abre la escena de ejemplo y pulsa **Reproducir**. Contiene dos segundos de onda a 24 fps. Blender puede reproducir las claves de forma guardadas incluso con la extensión desactivada. [Descargar la escena](examples/onda_animada.blend)
+
+1. Para crear tu propia animación, selecciona la malla de origen en modo Objeto. Pulsa **Cargar onda temporal** o selecciona tu script en el nodo.
+2. Pulsa **Crear copia animada**, indica el primer y el último fotograma y confirma. El intervalo inicial corresponde al rango de previsualización si está activo, o al rango de la escena. Durante el cálculo puedes usar **Cancelar animación**.
+3. Al terminar aparece un solo objeto con el sufijo **· blendfx animada**. Oculta la fuente si ambas superficies se superponen. Reproduce la línea de tiempo y guarda el archivo `.blend`.
+
+El nodo captura al inicio la malla evaluada, su transformación, el script, los controles y los FPS. Aplica cada muestra de `suax` a esas mismas coordenadas y varía el tiempo por fotograma. La copia usa una clave de forma absoluta por muestra e interpolación lineal entre muestras. Mantiene la primera y la última forma fuera del intervalo.
+
+Cada copia admite de 2 a 250 fotogramas y hasta 64 MiB de coordenadas de claves (`12 × vértices × fotogramas` bytes). Si la malla supera ese presupuesto, el nodo indica cuántos fotogramas caben. Blender necesita memoria adicional para la malla base y el cálculo en curso.
 
 ## Compilar para Blender
 
@@ -87,7 +99,13 @@ echo 'pt.pos += vec3(0, 1, 0)' | cargo run -p app-studio --example suax_point
 cargo test -p engine-wrangle -p engine-render
 ```
 
-Con la extensión instalada y activada en el repositorio local predeterminado de Blender, ejecuta `blender -b --python-exit-code 1 --python tests/blender_preview.py` y `blender -b --python-exit-code 1 --python tests/blender_mesh.py`.
+Con la extensión instalada y activada en el repositorio local predeterminado de Blender, ejecuta las pruebas de punto, malla y animación:
+
+```sh
+blender -b --python-exit-code 1 --python tests/blender_preview.py
+blender -b --python-exit-code 1 --python tests/blender_mesh.py
+blender -b --python-exit-code 1 --python tests/blender_animation.py
+```
 
 ## Memoria y ejecución
 

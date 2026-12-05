@@ -77,6 +77,14 @@ class SuaxPoint(bpy.types.Node):
         bake.enabled = row.enabled and _can_bake(context)
         bake.context_pointer_set("blendfx_node", self)
         bake.operator("blendfx.bake_mesh")
+        animation = layout.row()
+        animation.context_pointer_set("blendfx_node", self)
+        if _pending and _pending[0] == self and isinstance(_pending[3], AnimationBake):
+            animation.enabled = not _pending[3].cancelled
+            animation.operator("blendfx.cancel_animation")
+        else:
+            animation.enabled = bake.enabled
+            animation.operator("blendfx.bake_animation")
         if self.has_result:
             layout.label(text="Resultado: " + ", ".join(f"{v:.5g}" for v in self.result))
         if self.message:
@@ -85,6 +93,8 @@ class SuaxPoint(bpy.types.Node):
 
 _pending = None
 _engine = None
+MAX_ANIMATION_FRAMES = 250
+MAX_KEY_BYTES = 64 << 20
 
 
 def _can_bake(context):
@@ -95,16 +105,21 @@ def _can_bake(context):
 class MeshBake:
     """Instantánea evaluada. Solo el hilo de Blender toca los datablocks."""
 
-    def __init__(self, context, max_points):
+    def __init__(self, context, max_points, samples=0):
         depsgraph = context.evaluated_depsgraph_get()
         obj = context.active_object.evaluated_get(depsgraph)
         count = len(obj.data.vertices)
         if not 1 <= count <= max_points:
             raise ValueError(f"La malla evaluada debe tener entre 1 y {max_points} vértices")
+        # Cada clave de malla almacena tres float32 por vértice.
+        if samples * count * 12 > MAX_KEY_BYTES:
+            limit = MAX_KEY_BYTES // (count * 12)
+            raise ValueError(f"Con {count} vértices caben hasta {limit} fotogramas en 64 MiB de claves")
         self.ready = False
         self.name = context.active_object.name + " · blendfx"
         self.matrix = obj.matrix_world.copy()
         self.collection = context.scene.collection
+        self.object = None
         self.mesh = bpy.data.meshes.new_from_object(obj, preserve_all_data_layers=True, depsgraph=depsgraph)
         try:
             # Las asignaciones de material a nivel de objeto también pasan a la copia estática.
@@ -123,22 +138,89 @@ class MeshBake:
 
     def discard(self):
         try:
+            if self.object is not None:
+                bpy.data.objects.remove(self.object, do_unlink=True)
+        except ReferenceError:
+            pass
+        self.object = None
+        try:
             if self.mesh is not None and self.mesh.users == 0:
                 bpy.data.meshes.remove(self.mesh)
         except ReferenceError:
             pass
         self.mesh = None
 
+    def staging_object(self):
+        if self.object is None:
+            self.object = bpy.data.objects.new(self.name, self.mesh)
+            self.object.matrix_world = self.matrix
+        return self.object
+
     def publish(self):
-        obj = bpy.data.objects.new(self.name, self.mesh)
-        try:
-            obj.matrix_world = self.matrix
-            self.collection.objects.link(obj)
-        except Exception:
-            bpy.data.objects.remove(obj, do_unlink=True)
-            raise
+        obj = self.staging_object()
+        self.collection.objects.link(obj)
+        self.object = None
         self.mesh = None
         return obj.name
+
+
+class AnimationBake(MeshBake):
+    def __init__(self, context, max_points, frame_range, dt, source, edits, changed):
+        self.first, self.last = frame_range
+        samples = self.last - self.first + 1
+        if not 2 <= samples <= MAX_ANIMATION_FRAMES:
+            raise ValueError(f"Elige entre 2 y {MAX_ANIMATION_FRAMES} fotogramas consecutivos")
+        super().__init__(context, max_points, samples)
+        self.name += " animada"
+        self.frame = self.first
+        self.dt = dt
+        self.source = source
+        self.edits = edits
+        self.changed = changed
+        self.cancelled = False
+        self.action = None
+
+    def start(self):
+        self.base = self.coordinates()
+        return self.start_sample()
+
+    def start_sample(self):
+        timeline = (self.frame * self.dt, self.dt, max(0, self.frame))
+        return _engine.start_mesh(self.source, self.base, self.edits, self.changed, timeline)
+
+    def store_sample(self, result):
+        obj = self.staging_object()
+        if self.frame == self.first:
+            self.mesh.vertices.foreach_set("co", result)
+            self.mesh.update()
+        key = obj.shape_key_add(name=f"Fotograma {self.frame}", from_mix=False)
+        keys = self.mesh.shape_keys
+        if self.frame == self.first:
+            keys.use_relative = False
+        else:
+            key.points.foreach_set("co", result)
+        key.interpolation = "KEY_LINEAR"
+        if self.frame == self.last:
+            for frame, value in ((self.first, keys.key_blocks[0].frame), (self.last, key.frame)):
+                keys.eval_time = value
+                if not keys.keyframe_insert(data_path="eval_time", frame=frame):
+                    raise RuntimeError("No se pudo animar el tiempo de las claves de forma")
+                self.action = keys.animation_data.action
+            # Blender 5 usa canales por slot. Blender 4.3 expone fcurves en la acción.
+            if hasattr(self.action, "fcurve_ensure_for_datablock"):
+                curve = self.action.fcurve_ensure_for_datablock(keys, "eval_time")
+            else:
+                curve = self.action.fcurves.find("eval_time")
+            for point in curve.keyframe_points:
+                point.interpolation = "LINEAR"
+            curve.update()
+
+    def discard(self):
+        super().discard()
+        action = getattr(self, "action", None)
+        self.action = None
+        if action is not None and action.users == 0:
+            bpy.data.actions.remove(action)
 
 
 class CommitMesh(bpy.types.Operator):
@@ -164,11 +246,23 @@ def _poll():
         if result is None:
             finished = False
             return 0.05
+        if isinstance(bake, AnimationBake):
+            if bake.cancelled:
+                node.message = "Animación cancelada"
+                return None
+            bake.store_sample(result)
+            if bake.frame < bake.last:
+                bake.frame += 1
+                node.message = f"Calculando fotograma {bake.frame} de {bake.last}"
+                _pending = node, bake.start_sample(), digest, bake
+                finished = False
+                return 0.01
         _sync_controls(node, job.parameters())
         node.schema_hash = digest
         if bake:
-            bake.mesh.vertices.foreach_set("co", result)
-            bake.mesh.update()
+            if not isinstance(bake, AnimationBake):
+                bake.mesh.vertices.foreach_set("co", result)
+                bake.mesh.update()
             bake.ready = True
             if bpy.ops.blendfx.commit_mesh() != {"FINISHED"}:
                 raise RuntimeError("No se pudo enlazar la copia en la escena")
@@ -193,9 +287,9 @@ def _poll():
     return None
 
 
-def _start_job(operator, context, mesh=False):
+def _start_job(operator, context, mesh=False, frame_range=None):
     global _pending, _engine
-    node = getattr(context, "blendfx_node", None)
+    node = getattr(operator, "_target_node", None) or getattr(context, "blendfx_node", None)
     if _pending is not None or not isinstance(node, SuaxPoint) or node.source is None:
         return {"CANCELLED"}
     bake = None
@@ -221,8 +315,12 @@ def _start_job(operator, context, mesh=False):
         if mesh:
             if not _can_bake(context):
                 raise ValueError("Selecciona una malla en modo Objeto")
-            bake = MeshBake(context, blendfx_bridge.MAX_MESH_POINTS)
-            job = _engine.start_mesh(source, bake.coordinates(), edits, changed, timeline)
+            if frame_range is None:
+                bake = MeshBake(context, blendfx_bridge.MAX_MESH_POINTS)
+                job = _engine.start_mesh(source, bake.coordinates(), edits, changed, timeline)
+            else:
+                bake = AnimationBake(context, blendfx_bridge.MAX_MESH_POINTS, frame_range, dt, source, edits, changed)
+                job = bake.start()
         else:
             job = _engine.start_preview(source, tuple(node.point), edits, changed, timeline)
     except (ImportError, OSError, ValueError, RuntimeError, TypeError, MemoryError) as exc:
@@ -273,6 +371,40 @@ class BakeMesh(bpy.types.Operator):
         return _start_job(self, context, mesh=True)
 
 
+class BakeAnimation(bpy.types.Operator):
+    bl_idname = "blendfx.bake_animation"
+    bl_label = "Crear copia animada"
+    bl_description = "Evaluar suax por fotograma sobre la malla actual y guardar claves de forma"
+
+    first: bpy.props.IntProperty(name="Desde", default=1, min=-1048574, max=1048574)
+    last: bpy.props.IntProperty(name="Hasta", default=24, min=-1048574, max=1048574)
+
+    def invoke(self, context, event):
+        self._target_node = getattr(context, "blendfx_node", None)
+        scene = context.scene
+        self.first = scene.frame_preview_start if scene.use_preview_range else scene.frame_start
+        self.last = scene.frame_preview_end if scene.use_preview_range else scene.frame_end
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        return _start_job(self, context, mesh=True, frame_range=(self.first, self.last))
+
+
+class CancelAnimation(bpy.types.Operator):
+    bl_idname = "blendfx.cancel_animation"
+    bl_label = "Cancelar animación"
+
+    def execute(self, context):
+        if not _pending or _pending[0] != getattr(context, "blendfx_node", None):
+            return {"CANCELLED"}
+        bake = _pending[3]
+        if not isinstance(bake, AnimationBake):
+            return {"CANCELLED"}
+        bake.cancelled = True
+        _pending[0].message = "Cancelando…"
+        return {"FINISHED"}
+
+
 def _add_menu(self, context):
     if context.space_data.tree_type == BlendfxTree.bl_idname:
         op = self.layout.operator("node.add_node", text=SuaxPoint.bl_label)
@@ -303,7 +435,8 @@ def _draw_header(self, context):
         self.layout.template_ID(context.space_data, "node_tree", new="blendfx.new_graph")
 
 
-_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, LoadWave, BakeMesh, CommitMesh, NewGraph)
+_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, LoadWave, BakeMesh,
+            BakeAnimation, CancelAnimation, CommitMesh, NewGraph)
 
 
 @bpy.app.handlers.persistent
