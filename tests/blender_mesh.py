@@ -133,3 +133,37 @@ for phase in (0.0, 1.5):
     wave_xyz[:, 2] += 0.5 * np.sin(base_xyz[:, 0] * 2 + phase)
     np.testing.assert_allclose(result_xyz, wave_xyz, atol=2e-5, rtol=1e-5)
 print("blendfx OK: onda en malla con dos valores de fase")
+
+scene = bpy.context.scene
+scene.render.fps = 30
+scene.render.fps_base = 1.001
+step = scene.render.fps_base / scene.render.fps
+old_source = node.source
+old_code = old_source.as_string()
+with bpy.context.temp_override(area=area, blendfx_node=node):
+    assert bpy.ops.blendfx.load_wave() == {"FINISHED"}
+assert node.source != old_source and old_source.as_string() == old_code
+for frame, subframe in [(30, 0.5), (5, 0.0), (30, 0.5)]:
+    scene.frame_set(frame, subframe=subframe)
+    before = set(bpy.data.objects.keys())
+    start()
+    # El worker debe usar el instante de la captura aunque el usuario mueva el cursor.
+    scene.frame_set(90)
+    finish()
+    added = set(bpy.data.objects.keys()) - before
+    assert len(added) == 1, node.message
+    expected = base_xyz.copy()
+    expected[:, 2] += 0.5 * np.sin(expected[:, 0] * 2 - (frame + subframe) * step * 3)
+    np.testing.assert_allclose(positions(bpy.data.objects[added.pop()].data), expected, atol=2e-5)
+
+node.source.from_string("pt.pos = vec3(sim.index, sim.count, sim.frame)")
+before = set(bpy.data.objects.keys())
+start()
+finish()
+added = set(bpy.data.objects.keys()) - before
+assert len(added) == 1, node.message
+xyz = positions(bpy.data.objects[added.pop()].data)
+np.testing.assert_array_equal(xyz[:, 0], np.arange(len(base_xyz)))
+np.testing.assert_array_equal(xyz[:, 1], len(base_xyz))
+np.testing.assert_array_equal(xyz[:, 2], 90)
+print("blendfx OK: ejemplo instalado, tiempo capturado al iniciar, conteo e índice de cada vértice")

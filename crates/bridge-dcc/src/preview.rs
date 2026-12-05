@@ -1,4 +1,4 @@
-use engine_render::preview::{MAX_MESH_POINTS, MESH_BUDGET, PointPreview};
+use engine_render::preview::{MAX_MESH_POINTS, MESH_BUDGET, PointPreview, SimulationTime};
 use engine_wrangle::{Kernel, MAX_PARAMS, compile};
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::types::PyDict;
@@ -91,24 +91,26 @@ impl PreviewEngine {
         firewall(|| Ok(Self::default()))
     }
 
-    #[pyo3(signature = (source, point, overrides=None, schema_changed=false))]
+    #[pyo3(signature = (source, point, overrides=None, schema_changed=false, timeline=None))]
     fn start_preview(
         &self,
         source: &str,
         point: [f32; 3],
         overrides: Option<&Bound<'_, PyDict>>,
         schema_changed: bool,
+        timeline: Option<(f32, f32, u32)>,
     ) -> PyResult<PreviewJob> {
-        firewall(|| self.spawn(source, vec![point], overrides, schema_changed))
+        firewall(|| self.spawn(source, vec![point], overrides, schema_changed, timeline))
     }
 
-    #[pyo3(signature = (source, coordinates, overrides=None, schema_changed=false))]
+    #[pyo3(signature = (source, coordinates, overrides=None, schema_changed=false, timeline=None))]
     fn start_mesh(
         &self,
         source: &str,
         coordinates: PyReadonlyArray1<'_, f32>,
         overrides: Option<&Bound<'_, PyDict>>,
         schema_changed: bool,
+        timeline: Option<(f32, f32, u32)>,
     ) -> PyResult<PreviewJob> {
         firewall(|| {
             let flat = coordinates.as_slice()?;
@@ -119,7 +121,7 @@ impl PreviewEngine {
             }
             // Instantánea propiedad de Rust antes de salir del hilo de Blender.
             let points = bytemuck::cast_slice::<f32, [f32; 3]>(flat).to_vec();
-            self.spawn(source, points, overrides, schema_changed)
+            self.spawn(source, points, overrides, schema_changed, timeline)
         })
     }
 }
@@ -131,7 +133,10 @@ impl PreviewEngine {
         mut points: Vec<[f32; 3]>,
         overrides: Option<&Bound<'_, PyDict>>,
         schema_changed: bool,
+        timeline: Option<(f32, f32, u32)>,
     ) -> PyResult<PreviewJob> {
+        let (time, dt, frame) = timeline.unwrap_or_default();
+        let clock = SimulationTime { time, dt, frame };
         if source.len() > engine_wrangle::MAX_BYTES {
             return Err(PyRuntimeError::new_err("suax admite hasta 4096 bytes"));
         }
@@ -177,7 +182,7 @@ impl PreviewEngine {
                     }
                     gpu.as_mut()
                         .unwrap()
-                        .run_points(kernel, &mut points, &values)
+                        .run_points_at(kernel, &mut points, &values, clock)
                         .await
                 })
                 .map_err(|e| e.to_string())?;

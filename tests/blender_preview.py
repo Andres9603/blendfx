@@ -1,5 +1,6 @@
 """Prueba de la extensión instalada, con un adaptador wgpu disponible."""
 import time
+import math
 import bpy
 import importlib
 
@@ -65,6 +66,22 @@ node.source.from_string("pt.pos = vec3(0)")
 evaluate()
 assert not node.controls and tuple(node.result) == (0, 0, 0)
 print("blendfx OK: edición, rangos, cambio de esquema y compatibilidad sin parámetros")
+
+scene = bpy.context.scene
+scene.render.fps = 24
+scene.render.fps_base = 1.001
+step = scene.render.fps_base / scene.render.fps
+node.source.from_string("pt.pos = vec3(sim.time, sim.dt, sim.frame)")
+for frame, subframe in [(24, 0.5), (-2, 0.25), (0, 0.0)]:
+    scene.frame_set(frame, subframe=subframe)
+    evaluate()
+    expected = ((frame + subframe) * step, step, max(frame, 0))
+    assert all(math.isclose(actual, want, rel_tol=1e-6, abs_tol=1e-7)
+               for actual, want in zip(node.result, expected)), (tuple(node.result), expected, node.message)
+node.source.from_string("param sim float = 5\npt.pos = vec3(sim.index, sim.count, sim)")
+evaluate()
+assert tuple(node.result) == (0, 1, 5), node.message
+print("blendfx OK: tiempo fraccionario y negativo, FPS, índice y conteo en el nodo")
 
 # Guardar y abrir el .blend invalida las referencias RNA y el motor en caché.
 import tempfile

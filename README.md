@@ -4,7 +4,7 @@ Addon de Blender con un motor Rust/wgpu y **suax**, un lenguaje de kernels para 
 
 ## Instalar en Windows x64
 
-En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.4.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
+En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.5.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
 
 ## Probar el primer nodo
 
@@ -48,6 +48,24 @@ pt.pos += vec3(0, 0, math.sin(pt.pos.x * frecuencia + fase)) * amplitud
 ```
 
 Los componentes de `vec3` admiten las operaciones escalares `+`, `-`, `*` y `/`, paréntesis y las funciones `math.sin` y `math.cos` con argumentos en radianes. Para usar una expresión compuesta como factor de todo el vector, escríbela entre paréntesis.
+
+## Probar la onda en distintos fotogramas
+
+1. Selecciona una cuadrícula subdividida y pulsa **Cargar onda temporal** en el nodo **suax · Punto**. El ejemplo viene en el ZIP y se abre como un texto editable.
+2. Elige un fotograma y pulsa **Crear copia de la malla activa**. Mueve el cursor de tiempo, mantén seleccionada la cuadrícula de origen y crea otra copia. Cada copia guarda la forma de la onda en el instante en que pulsaste el botón.
+3. Ajusta **velocidad** para cambiar la rapidez del desplazamiento en radianes por segundo. Un valor negativo invierte el sentido. [Ver el script](examples/onda_temporal.suax)
+
+![Onda temporal sobre una cuadrícula, calculada en 24 fotogramas con blendfx](docs/onda-temporal.gif)
+
+| Variable de solo lectura | Valor en Blender |
+| --- | --- |
+| `sim.time` | Tiempo en segundos desde el fotograma 0, incluido el subfotograma. Admite tiempos negativos. |
+| `sim.dt` | Duración de un fotograma en segundos, calculada como `fps_base / fps`. |
+| `sim.frame` | Fotograma entero actual. Los fotogramas negativos se representan como 0 porque el campo es de tipo `uint`. |
+| `sim.index` | Índice del vértice en la malla evaluada, empezando en 0. En **Probar punto** vale 0. |
+| `sim.count` | Cantidad de vértices evaluados. En **Probar punto** vale 1. |
+
+Las expresiones escalares del nodo convierten los tres enteros a `float` al usarlos en cálculos. Los cambios de fotograma reutilizan el mismo shader. El nodo toma una muestra cuando pulsas uno de los dos botones de ejecución.
 
 ## Compilar para Blender
 

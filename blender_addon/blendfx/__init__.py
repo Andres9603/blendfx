@@ -1,5 +1,6 @@
 """Editor de nodos blendfx para Blender 4.3+."""
 import hashlib
+from pathlib import Path
 import bpy
 
 
@@ -59,6 +60,10 @@ class SuaxPoint(bpy.types.Node):
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "source", text="")
+        example = layout.row()
+        example.enabled = _pending is None
+        example.context_pointer_set("blendfx_node", self)
+        example.operator("blendfx.load_wave", icon="TEXT")
         layout.prop(self, "point")
         controls = layout.column()
         controls.enabled = _pending is None
@@ -210,13 +215,16 @@ def _start_job(operator, context, mesh=False):
         digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
         edits = {c.name: c["value"] for c in node.controls if c["value"] != c.initial}
         changed = digest != node.schema_hash
+        scene = context.scene
+        dt = scene.render.fps_base / scene.render.fps
+        timeline = ((scene.frame_current + scene.frame_subframe) * dt, dt, max(0, scene.frame_current))
         if mesh:
             if not _can_bake(context):
                 raise ValueError("Selecciona una malla en modo Objeto")
             bake = MeshBake(context, blendfx_bridge.MAX_MESH_POINTS)
-            job = _engine.start_mesh(source, bake.coordinates(), edits, changed)
+            job = _engine.start_mesh(source, bake.coordinates(), edits, changed, timeline)
         else:
-            job = _engine.start_preview(source, tuple(node.point), edits, changed)
+            job = _engine.start_preview(source, tuple(node.point), edits, changed, timeline)
     except (ImportError, OSError, ValueError, RuntimeError, TypeError, MemoryError) as exc:
         if bake:
             bake.discard()
@@ -235,6 +243,25 @@ class PreviewPoint(bpy.types.Operator):
 
     def execute(self, context):
         return _start_job(self, context)
+
+
+class LoadWave(bpy.types.Operator):
+    bl_idname = "blendfx.load_wave"
+    bl_label = "Cargar onda temporal"
+    bl_description = "Abrir el ejemplo en un nuevo texto y usarlo en este nodo"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        node = getattr(context, "blendfx_node", None)
+        if _pending is not None or not isinstance(node, SuaxPoint):
+            return {"CANCELLED"}
+        path = Path(__file__).parent / "examples" / "onda_temporal.suax"
+        try:
+            node.source = bpy.data.texts.load(str(path), internal=True)
+        except (OSError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
 
 class BakeMesh(bpy.types.Operator):
@@ -276,7 +303,7 @@ def _draw_header(self, context):
         self.layout.template_ID(context.space_data, "node_tree", new="blendfx.new_graph")
 
 
-_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, BakeMesh, CommitMesh, NewGraph)
+_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, LoadWave, BakeMesh, CommitMesh, NewGraph)
 
 
 @bpy.app.handlers.persistent

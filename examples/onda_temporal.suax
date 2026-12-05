@@ -1,0 +1,5 @@
+// Onda que se desplaza a lo largo del eje X con el tiempo de la escena.
+param amplitud float = 0.5 [0..3]
+param frecuencia float = 2 [0..12]
+param velocidad float = 3 [-12..12]
+pt.pos += vec3(0, 0, math.sin(pt.pos.x * frecuencia - sim.time * velocidad)) * amplitud

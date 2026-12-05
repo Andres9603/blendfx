@@ -4,6 +4,13 @@ use anyhow::{Context, Result, ensure};
 use engine_wrangle::MAX_PARAMS;
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
+#[derive(Clone, Copy, Default)]
+pub struct SimulationTime {
+    pub time: f32,
+    pub dt: f32,
+    pub frame: u32,
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SimUniform {
@@ -254,6 +261,21 @@ impl PointPreview {
         points: &mut [[f32; 3]],
         values: &[f32],
     ) -> Result<()> {
+        self.run_points_at(kernel, points, values, SimulationTime::default())
+            .await
+    }
+
+    pub async fn run_points_at(
+        &mut self,
+        kernel: &engine_wrangle::Kernel,
+        points: &mut [[f32; 3]],
+        values: &[f32],
+        clock: SimulationTime,
+    ) -> Result<()> {
+        ensure!(
+            clock.time.is_finite() && clock.dt.is_finite() && clock.dt >= 0.0,
+            "Tiempo de simulación inválido"
+        );
         let count = points.len();
         ensure!(
             (1..=MAX_MESH_POINTS).contains(&count),
@@ -301,9 +323,9 @@ impl PointPreview {
             }
         }
         let uniform = SimUniform {
-            time: 0.,
-            dt: 0.,
-            frame: 0,
+            time: clock.time,
+            dt: clock.dt,
+            frame: clock.frame,
             count: count as u32,
         };
         ctx.queue

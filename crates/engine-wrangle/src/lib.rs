@@ -219,6 +219,18 @@ impl Parser<'_> {
         if self.token == Some(Ok(Token::Ident)) {
             let name = self.lexer.slice();
             self.advance();
+            if name == "sim" && self.take(Token::Dot) {
+                let expression = match self.lexer.slice() {
+                    "time" => "sim.time",
+                    "dt" => "sim.dt",
+                    "frame" => "f32(sim.frame)",
+                    "count" => "f32(sim.count)",
+                    "index" => "f32(gid.x)",
+                    _ => return Err(self.error("variable de simulación desconocida")),
+                };
+                self.expect(Token::Ident, "se esperaba una variable de simulación")?;
+                return Ok(expression.to_owned());
+            }
             if name == "math" && self.take(Token::Dot) {
                 let func = self.lexer.slice();
                 if self.token != Some(Ok(Token::Ident)) || !matches!(func, "sin" | "cos") {
@@ -480,6 +492,25 @@ mod tests {
             .map(|i| format!("param p{i} float = 0\n"))
             .collect();
         assert!(compile(&(many + "pt.pos = vec3(0)")).is_err());
+    }
+
+    #[test]
+    fn simulation_globals_are_read_only_and_validate() {
+        let source = "param sim float = 2\npt.pos = vec3(sim.time * sim, sim.dt, sim.frame)\npt.pos += vec3(sim.index / sim.count)";
+        let kernel = compile(source).unwrap();
+        let module = naga::front::wgsl::parse_str(&kernel.wgsl).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        for invalid in ["sim.frame = 2", "pt.pos = vec3(sim.unknown)"] {
+            assert_eq!(
+                compile(&format!("// suax\n{invalid}")).err().unwrap().line,
+                2
+            );
+        }
     }
 
     #[test]

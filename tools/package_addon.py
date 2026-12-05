@@ -51,6 +51,7 @@ def main():
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("blender_manifest.toml", manifest + f'\nplatforms = ["{target}"]\n')
         archive.write(addon / "__init__.py", "__init__.py")
+        archive.write(ROOT / "examples" / "onda_temporal.suax", "examples/onda_temporal.suax")
         archive.write(args.library, "blendfx_bridge" + suffix)
         for license in ["LICENSE-MIT", "LICENSE-APACHE"]:
             archive.write(ROOT / license, license)
