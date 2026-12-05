@@ -16,3 +16,6 @@ numpy = "0.23"
 engine-wrangle = { path = "../engine-wrangle" }
 pollster.workspace = true
 wgpu.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+pyo3 = { version = "0.23", features = ["generate-import-lib"] }

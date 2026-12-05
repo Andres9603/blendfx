@@ -114,3 +114,22 @@ with bpy.context.temp_override(area=area, blendfx_node=node):
 finish()
 assert tuple(node.result) == (3, 8, 8), node.message
 print("blendfx OK: 130 vértices evaluados, atributos, material, transformación, recuperación y 1.000.003 vértices")
+
+# Ejemplo distribuido: cotejar cada vértice de la copia con la onda analítica.
+from pathlib import Path
+active(obj)
+node.source.from_string((Path(__file__).resolve().parents[1] / "examples" / "onda.suax").read_text(encoding="utf-8"))
+base_xyz = positions(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data)
+for phase in (0.0, 1.5):
+    if phase:
+        node.controls["fase"]["value"] = phase
+    before = set(bpy.data.objects.keys())
+    start()
+    finish()
+    new_objects = set(bpy.data.objects.keys()) - before
+    assert len(new_objects) == 1, node.message
+    result_xyz = positions(bpy.data.objects[new_objects.pop()].data)
+    wave_xyz = base_xyz.copy()
+    wave_xyz[:, 2] += 0.5 * np.sin(base_xyz[:, 0] * 2 + phase)
+    np.testing.assert_allclose(result_xyz, wave_xyz, atol=2e-5, rtol=1e-5)
+print("blendfx OK: onda en malla con dos valores de fase")

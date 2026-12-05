@@ -5,6 +5,8 @@ use std::fmt::Write;
 pub const MAX_BYTES: usize = 4096;
 pub const MAX_PARAMS: usize = 16;
 const MAX_STATEMENTS: usize = 64;
+const MAX_EXPRESSION_DEPTH: usize = 16;
+const MAX_OPERATORS: usize = 64;
 
 #[derive(Logos, Debug, PartialEq, Copy, Clone)]
 #[logos(skip r"[ \t\r]+|//[^\n]*")]
@@ -19,6 +21,10 @@ enum Token {
     RightBracket,
     #[token("..")]
     Range,
+    #[token("+")]
+    Plus,
+    #[token("/")]
+    Slash,
     #[token("*")]
     Star,
     #[regex(r"[a-zA-Z_][a-zA-Z_0-9]*")]
@@ -148,12 +154,57 @@ impl Parser<'_> {
         })
     }
 
-    fn scalar(
+    // Precedencia ascendente; el lado derecho usa prec + 1 para asociatividad izquierda.
+    fn expression(
         &mut self,
         params: &[Parameter],
         reads_params: &mut bool,
+        min_prec: u8,
+        depth: usize,
+        ops: &mut usize,
     ) -> Result<String, Diagnostic> {
-        let sign = if self.take(Token::Minus) { "-" } else { "" };
+        let mut lhs = self.atom(params, reads_params, depth, ops)?;
+        loop {
+            let (prec, op) = match self.token {
+                Some(Ok(Token::Plus)) => (1, "+"),
+                Some(Ok(Token::Minus)) => (1, "-"),
+                Some(Ok(Token::Star)) => (2, "*"),
+                Some(Ok(Token::Slash)) => (2, "/"),
+                _ => break,
+            };
+            if prec < min_prec {
+                break;
+            }
+            *ops += 1;
+            if *ops > MAX_OPERATORS {
+                return Err(self.error("demasiadas operaciones en una expresión"));
+            }
+            self.advance();
+            let rhs = self.expression(params, reads_params, prec + 1, depth, ops)?;
+            lhs = format!("({lhs} {op} {rhs})");
+        }
+        Ok(lhs)
+    }
+
+    fn atom(
+        &mut self,
+        params: &[Parameter],
+        reads_params: &mut bool,
+        depth: usize,
+        ops: &mut usize,
+    ) -> Result<String, Diagnostic> {
+        if depth >= MAX_EXPRESSION_DEPTH {
+            return Err(self.error("expresión demasiado anidada"));
+        }
+        if self.take(Token::Minus) {
+            let arg = self.atom(params, reads_params, depth + 1, ops)?;
+            return Ok(format!("(-{arg})"));
+        }
+        if self.take(Token::Open) {
+            let arg = self.expression(params, reads_params, 1, depth + 1, ops)?;
+            self.expect(Token::Close, "se esperaba )")?;
+            return Ok(arg);
+        }
         if self.take(Token::Pt) {
             self.expect(Token::Dot, "se esperaba pt.pos")?;
             self.expect(Token::Pos, "solo se admite pt.pos")?;
@@ -162,24 +213,34 @@ impl Parser<'_> {
             if self.token != Some(Ok(Token::Ident)) || !matches!(axis, "x" | "y" | "z") {
                 return Err(self.error("componente de posición inválida"));
             }
-            let expression = format!("{sign}pos.{axis}");
             self.advance();
-            return Ok(expression);
+            return Ok(format!("pos.{axis}"));
         }
         if self.token == Some(Ok(Token::Ident)) {
             let name = self.lexer.slice();
+            self.advance();
+            if name == "math" && self.take(Token::Dot) {
+                let func = self.lexer.slice();
+                if self.token != Some(Ok(Token::Ident)) || !matches!(func, "sin" | "cos") {
+                    return Err(self.error("se esperaba math.sin o math.cos"));
+                }
+                self.advance();
+                self.expect(Token::Open, "se esperaba (")?;
+                let arg = self.expression(params, reads_params, 1, depth + 1, ops)?;
+                self.expect(Token::Close, "se esperaba un solo argumento y )")?;
+                return Ok(format!("{func}({arg})"));
+            }
             let slot = params
                 .iter()
                 .position(|p| p.name == name)
                 .ok_or_else(|| self.error("parámetro sin declarar"))?;
-            self.advance();
             *reads_params = true;
-            return Ok(format!("{sign}user.p{slot}"));
+            return Ok(format!("user.p{slot}"));
         }
         if self.token != Some(Ok(Token::Number)) {
-            return Err(self.error("se esperaba un número, parámetro o componente de pt.pos"));
+            return Err(self.error("se esperaba una expresión float"));
         }
-        Ok(format!("{sign}{:?}", self.number()?))
+        Ok(format!("{:?}", self.number()?))
     }
 
     fn end_statement(&self) -> Result<(), Diagnostic> {
@@ -286,23 +347,24 @@ pub fn compile(source: &str) -> Result<Kernel, Diagnostic> {
         p.advance();
         p.expect(Token::Vector, "se esperaba vec3")?;
         p.expect(Token::Open, "se esperaba (")?;
-        let x = p.scalar(&parameters, &mut reads_params)?;
-        let (y, z) = if p.take(Token::Comma) {
-            let y = p.scalar(&parameters, &mut reads_params)?;
+        let x = p.expression(&parameters, &mut reads_params, 1, 0, &mut 0)?;
+        let vector = if p.take(Token::Comma) {
+            let y = p.expression(&parameters, &mut reads_params, 1, 0, &mut 0)?;
             p.expect(Token::Comma, "vec3 necesita uno o tres componentes")?;
-            (y, p.scalar(&parameters, &mut reads_params)?)
+            let z = p.expression(&parameters, &mut reads_params, 1, 0, &mut 0)?;
+            format!("vec3<f32>({x}, {y}, {z})")
         } else {
-            (x.clone(), x.clone())
+            format!("vec3<f32>({x})")
         };
         p.expect(Token::Close, "se esperaba )")?;
         let factor = if p.take(Token::Star) {
-            format!(" * {}", p.scalar(&parameters, &mut reads_params)?)
+            format!(" * {}", p.atom(&parameters, &mut reads_params, 0, &mut 0)?)
         } else {
             String::new()
         };
         p.end_statement()?;
         source_map.push((source_map.len(), line));
-        writeln!(body, "    pos {op} vec3<f32>({x}, {y}, {z}){factor};").unwrap();
+        writeln!(body, "    pos {op} {vector}{factor};").unwrap();
     }
     if source_map.is_empty() {
         return Err(p.error("kernel vacío"));
@@ -418,6 +480,38 @@ mod tests {
             .map(|i| format!("param p{i} float = 0\n"))
             .collect();
         assert!(compile(&(many + "pt.pos = vec3(0)")).is_err());
+    }
+
+    #[test]
+    fn trig_and_precedence() {
+        let k = compile("param math float = 3\npt.pos = vec3(math.sin(pt.pos.x * math + 1), math.cos(0), 8 / 4 / 2) * (2 - 1)").unwrap();
+        assert!(k.wgsl.contains("sin(((pos.x * user.p0) + 1.0))"));
+        assert!(k.wgsl.contains("((8.0 / 4.0) / 2.0)"));
+        let module = naga::front::wgsl::parse_str(&k.wgsl).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        for expr in ["math.pow(2)", "math.sin(1,2)", "math.cos()", "1 +"] {
+            assert_eq!(
+                compile(&format!("// prueba\npt.pos = vec3({expr})"))
+                    .err()
+                    .unwrap()
+                    .line,
+                2
+            );
+        }
+        assert!(
+            compile(&format!(
+                "pt.pos = vec3({}0{})",
+                "(".repeat(32),
+                ")".repeat(32)
+            ))
+            .is_err()
+        );
+        assert!(compile(&format!("pt.pos = vec3(0{})", " + 1".repeat(65))).is_err());
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 Addon de Blender con un motor Rust/wgpu y **suax**, un lenguaje de kernels para efectos visuales. El nombre de suax viene de Sua, de la mitología colombiana, y la x de VFX y *expression*.
 
+## Instalar en Windows x64
+
+En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.4.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
+
 ## Probar el primer nodo
 
 1. Instala el ZIP de tu plataforma desde **Preferencias → Obtener extensiones → menú → Instalar desde disco** en Blender 4.3 o posterior.
@@ -32,9 +36,22 @@ pt.pos += vec3(0, 0, pt.pos.x) * pt.pos.y
 
 El resultado tiene altura `z + x*y`. Los cambios posteriores en el script o en la fuente se aplican al crear otra copia. El bake admite entre 1 y 1.048.576 vértices evaluados. El motor despacha grupos de 64 hilos y lee el resultado una vez. Blender captura y publica los datos en el hilo principal; el worker recibe un bloque de coordenadas propio.
 
+## Crear una onda
+
+En el editor de texto abre el ejemplo y selecciónalo como script del nodo. En una cuadrícula subdividida, pulsa **Crear copia de la malla activa**. El control **amplitud** cambia la altura, **frecuencia** define la frecuencia angular en radianes por unidad y **fase** desplaza la onda. [Script completo](examples/onda.suax)
+
+```go
+param amplitud float = 0.5 [0..3]
+param frecuencia float = 2 [0..12]
+param fase float = 0 [-6.283185..6.283185]
+pt.pos += vec3(0, 0, math.sin(pt.pos.x * frecuencia + fase)) * amplitud
+```
+
+Los componentes de `vec3` admiten las operaciones escalares `+`, `-`, `*` y `/`, paréntesis y las funciones `math.sin` y `math.cos` con argumentos en radianes. Para usar una expresión compuesta como factor de todo el vector, escríbela entre paréntesis.
+
 ## Compilar para Blender
 
-Necesitas Rust (edición 2024), Python 3.11 o posterior, un entorno nativo de compilación para tu plataforma y un adaptador compatible con wgpu. Desde la raíz, compila `cargo build --locked --release -p bridge-dcc`. El empaquetador incluye la biblioteca de la plataforma actual y genera un ZIP en `dist/`.
+Necesitas Rust (edición 2024), Python 3.11 o posterior, un entorno nativo de compilación para tu plataforma y un adaptador compatible con wgpu. Desde la raíz, compila `cargo build --locked --release -p bridge-dcc`. Para Windows nativo usa la cadena de herramientas Rust MSVC de 64 bits y Visual Studio Build Tools con C++. El empaquetador detecta la arquitectura de los DLL de Windows desde su cabecera PE y genera un ZIP en `dist/`.
 
 ```sh
 # Linux
