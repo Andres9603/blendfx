@@ -176,8 +176,8 @@ impl CadEdgeComputePass {
         cpass.set_pipeline(&self.pipeline);
         cpass.set_bind_group(0, bind_group, &[]);
 
-        let wg_x = (params.viewport_size[0] + 15) / 16;
-        let wg_y = (params.viewport_size[1] + 15) / 16;
+        let wg_x = params.viewport_size[0].div_ceil(16);
+        let wg_y = params.viewport_size[1].div_ceil(16);
         cpass.dispatch_workgroups(wg_x, wg_y, 1);
     }
 }

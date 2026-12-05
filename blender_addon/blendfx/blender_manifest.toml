@@ -1,0 +1,10 @@
+schema_version = "1.0.0"
+id = "blendfx"
+version = "0.1.0"
+name = "blendfx"
+tagline = "Prueba kernels suax sobre puntos con Rust y wgpu"
+maintainer = "Andres9603"
+type = "add-on"
+tags = ["Node", "Physics"]
+blender_version_min = "4.3.0"
+license = ["SPDX:MIT", "SPDX:Apache-2.0"]

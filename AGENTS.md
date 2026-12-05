@@ -1,13 +1,12 @@
 # AGENTS.md — Constitución de Ingeniería y Disciplina de Silicio
 
 ## Misión del Proyecto
-Construir un núcleo de renderizado 3D GPU-Driven en **Rust + wgpu + WGSL** capaz de escalar hacia visualización arquitectónica fotorrealista (estilo D5 Render) y modelado técnico CAD/BIM (estilo SketchUp/Blender), con puente Zero-Copy en Python (`PyO3`) para Blender e IngeTrazo.
+Construir **blendfx**, un addon de Blender para geometría procedural y VFX con kernels **suax** ejecutados por Rust/wgpu. El visor nativo sirve como banco de pruebas independiente.
 
-## Documentación de Referencia Obligatoria
-Antes de diseñar cualquier subsistema nuevo, consulta los documentos en `/docs`:
-- `docs/01_BIBLIOGRAFIA_SILICIO.md`: Fundamentos de memoria, curvas de Morton y arquitectura de GPU.
-- `docs/02_ARCHITECTURE.md`: Diseño modular del Render Graph (Modo Trabajo vs. Modo Realista).
-- `docs/03_DEEP_RESEARCH_WGPU.md`: Especificaciones de GPU-Driven, Bindless, Radiance Cascades y PyO3 Zero-Copy.
+## Documentación de referencia
+- `docs/ARQUITECTURA_v0.1.txt` define los subsistemas, cortafuegos y fases del proyecto.
+- `docs/SUAX_SPEC_v0.1.txt` especifica el lenguaje objetivo.
+- `README.md` describe el subconjunto implementado y cómo probarlo.
 
 ## Reglas Inquebrantables de Rendimiento (Hardware & GPU)
 1. **GPU-Driven First:** Toda geometría estática/dinámica debe consolidarse en un `GlobalVertexBuffer` y `GlobalIndexBuffer`. El descarte de primitivas (Frustum Culling) se ejecuta en Compute Shaders generando comandos de 20 bytes (`DrawIndexedIndirectArgs`) consumidos por `multi_draw_indexed_indirect_count` (prohibido hacer `readback` del conteo a CPU).

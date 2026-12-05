@@ -4,12 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [lib]
-name = "aether_bridge"
+name = "blendfx_bridge"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 engine-core = { path = "../engine-core" }
 engine-render = { path = "../engine-render" }
 bytemuck.workspace = true
-pyo3 = { version = "0.23", features = ["extension-module"] }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311"] }
 numpy = "0.23"
+engine-wrangle = { path = "../engine-wrangle" }
+pollster.workspace = true
+wgpu.workspace = true

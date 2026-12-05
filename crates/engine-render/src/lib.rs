@@ -1,11 +1,13 @@
+pub mod budget;
 pub mod csm;
 pub mod edge_pass;
 pub mod gltf_loader;
 pub mod pbr;
+pub mod preview;
 pub mod profiler;
 pub mod renderer;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use engine_core::{DrawIndexedIndirectArgs, InstanceCullData};
 use std::num::NonZeroU64;
@@ -46,14 +48,17 @@ impl GpuContext {
 
         let required_features = supported & desired_features;
 
-        let mut required_limits = wgpu::Limits::default();
-        required_limits.max_storage_buffer_binding_size = 512 * 1024 * 1024;
-        required_limits.max_buffer_size = 512 * 1024 * 1024;
+        let limits = adapter.limits();
+        let required_limits = wgpu::Limits {
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size.min(512 << 20),
+            max_buffer_size: limits.max_buffer_size.min(512 << 20),
+            ..Default::default()
+        };
 
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
-                    label: Some("Aether GPU-Driven Core Device"),
+                    label: Some("blendfx GPU-Driven Core Device"),
                     required_features,
                     required_limits,
                     memory_hints: wgpu::MemoryHints::Performance,
@@ -94,7 +99,9 @@ impl GpuContext {
             return;
         };
 
-        if let Some(mut mapped_view) = self.queue.write_buffer_with(target_buffer, offset, byte_size)
+        if let Some(mut mapped_view) =
+            self.queue
+                .write_buffer_with(target_buffer, offset, byte_size)
         {
             mapped_view.copy_from_slice(raw_bytes);
         }
@@ -114,10 +121,45 @@ pub struct SceneMegaBuffers {
 }
 
 impl SceneMegaBuffers {
-    pub fn new(device: &Device, max_vertices: u64, max_indices: u64, max_instances: u64) -> Self {
+    pub fn try_new(
+        device: &Device,
+        max_vertices: u64,
+        max_indices: u64,
+        max_instances: u64,
+        available_bytes: u64,
+    ) -> Result<Self> {
+        ensure!(
+            max_vertices <= i32::MAX as u64
+                && max_indices <= u32::MAX as u64
+                && max_instances <= u32::MAX as u64,
+            "La escena supera el rango de los comandos indirectos"
+        );
+        let limits = device.limits();
+        let mut budget = budget::VramBudgeter::new(available_bytes);
+        let storage_limit =
+            u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        // Completar la reserva del conjunto antes de la primera asignación del driver.
+        let vertex_bytes = budget.reserve(
+            max_vertices,
+            size_of::<GpuVertex>() as u64,
+            limits.max_buffer_size,
+        )?;
+        let index_bytes =
+            budget.reserve(max_indices, size_of::<u32>() as u64, limits.max_buffer_size)?;
+        let instance_bytes = budget.reserve(
+            max_instances,
+            size_of::<InstanceCullData>() as u64,
+            storage_limit,
+        )?;
+        let draw_bytes = budget.reserve(
+            max_instances,
+            size_of::<DrawIndexedIndirectArgs>() as u64,
+            storage_limit,
+        )?;
+        let count_bytes = budget.reserve(1, size_of::<u32>() as u64, storage_limit)?;
         let global_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("GlobalVertexBuffer"),
-            size: max_vertices * std::mem::size_of::<GpuVertex>() as u64,
+            size: vertex_bytes,
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST,
@@ -126,7 +168,7 @@ impl SceneMegaBuffers {
 
         let global_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("GlobalIndexBuffer"),
-            size: max_indices * std::mem::size_of::<u32>() as u64,
+            size: index_bytes,
             usage: wgpu::BufferUsages::INDEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST,
@@ -135,14 +177,14 @@ impl SceneMegaBuffers {
 
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("GlobalInstanceBuffer"),
-            size: max_instances * std::mem::size_of::<InstanceCullData>() as u64,
+            size: instance_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let indirect_draw_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("IndirectDrawArgsBuffer"),
-            size: max_instances * std::mem::size_of::<DrawIndexedIndirectArgs>() as u64,
+            size: draw_bytes,
             usage: wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST,
@@ -151,14 +193,14 @@ impl SceneMegaBuffers {
 
         let indirect_count_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("IndirectDrawCountBuffer"),
-            size: std::mem::size_of::<u32>() as u64,
+            size: count_bytes,
             usage: wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        Self {
+        Ok(Self {
             global_vertex_buffer,
             global_index_buffer,
             instance_buffer,
@@ -167,7 +209,7 @@ impl SceneMegaBuffers {
             vertex_cursor: 0,
             index_cursor: 0,
             instance_count: 0,
-        }
+        })
     }
 
     /// Inserta una malla en el MegaBuffer y devuelve (base_vertex, first_index, index_count)

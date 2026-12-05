@@ -1,0 +1,401 @@
+ESPECIFICACIÓN TÉCNICA DE LENGUAJE · blendfx
+Especificación Formal del Lenguaje: suax
+(v0.1)
+ Nombre del lenguaje                   suax (Sua de la mitología colombiana + x de VFX y expression)
+ Paradigma                            SPMD (Single Program, Multiple Data) orientado a kernels de cómputo en
+                                      GPU
+ Estética de sintaxis                 Inspirada en Go (minimalista, sin punto y coma, declaración corta := )
+ Backend objetivo                     WGSL estándar vía wgpu / Naga (Vulkan, DX12, Metal)
+ Compilador anfitrión                 Crate engine-wrangle en Rust (cero runtime, cero Garbage Collector,
+                                      compilación < 2 ms)
+ Licencia objetivo del                Dual MIT / Apache-2.0 (compatible con GPLv3 / Blender)
+ ecosistema
+
+1. Filosofía y Modelo de Ejecución
+suax no es un lenguaje de propósito general; es un lenguaje de kernels de datos masivos.
+Cada script define la operación que se ejecuta en paralelo sobre un único elemento de un dominio
+(un punto, una partícula o un vóxel), y el hardware GPU dispara millones de hilos simultáneos.
+Reglas Fundamentales de Silicio
+1. Cero memoria dinámica en runtime: No existen punteros ( *T ), nil , new , make , slices
+   dinámicos ni recursión. Todas las variables locales viven en registros de la GPU.
+2. Almacenamiento SoA (Structure of Arrays): Los atributos de geometría residen en buffers
+   contiguos independientes en VRAM ( attr_pos , attr_vel , attr_color ). El compilador
+   analiza qué atributos toca el código y enlaza únicamente esos buffers en el BindGroup .
+3. Costo cero de la estética Go: Toda la sintaxis se reduce (lowering) a WGSL puro antes de pasar
+   a Naga. El código máquina resultante en GPU es idéntico al WGSL escrito manualmente.
+2. Reglas Léxicas y Sintaxis Base
+2.1 Inserción Automática de Fin de Sentencia (ASI)
+Igual que en Go, el punto y coma ; es opcional y se omite por convención. El lexer inserta un
+terminador de sentencia implícito al encontrar un salto de línea ( \n ) inmediatamente después de
+cualquiera de estos tokens:
+   Identificadores ( pos , vel , x )
+   Literales numéricos o booleanos ( 42 , 3.14 , true )
+   Palabras clave de salto ( break , continue , return )
+   Delimitadores de cierre ( ) , ] , } )
+
+   Consecuencia obligatoria (estilo Go): La llave de apertura { de if , for y func debe ir en la
+   misma línea que su encabezado.
+
+2.2 Comentarios e Identificadores
+   Comentario de línea: // texto
+   Comentario de bloque: /* texto */
+   Convención de estilo: snake_case y minúsculas para módulos y funciones ( noise.curl3 ,
+    math.sin , geo.nearby ). No existe la convención de mayúsculas exportadas de Go.
+
+2.3 Variables y Mutabilidad
+En un kernel artístico iterativo, las variables locales son mutables por defecto:
+   Declaración corta con inferencia: curl := noise.curl3(sample)
+   Declaración explícita: var acc vec3 = vec3(0)
+   Constante en tiempo de compilación: const PI = 3.14159265
+   Asignación compuesta: = , += , -= , *= , /=
+2.4 Control de Flujo
+Sin paréntesis obligatorios alrededor de condiciones y con un único constructor de bucle ( for ):
+
+  // Condicional
+  if dist > 0.001 && heat < 1.0 {
+      pt.vel *= 0.98
+  } else {
+      pt.vel = vec3(0)
+  }
+
+  // Bucle clásico estilo C/Go
+  for i := 0; i < 8; i += 1 {
+      acc += noise.simplex3(p * freq) * amp
+      freq *= 2.0
+      amp *= 0.5
+  }
+
+  // Bucle condicional (reemplaza a while)
+  for step < max_steps {
+      step += 1
+  }
+
+  // Bucle acelerado sobre consultas espaciales (Spatial Hash GPU)
+  for other := range geo.nearby(pt.pos, radius) {
+      // ...
+  }
+
+2.5 Funciones Auxiliares Locales
+Se permiten funciones locales sin recursión (las cuales Naga inlinea según conveniencia del
+hardware):
+
+  func falloff(d float, max_d float) float {
+      t := clamp(1.0 - d / max_d, 0, 1)
+      return t * t * (3.0 - 2.0 * t)
+  }
+
+3. Sistema de Tipos y Empaquetado en Silicio
+Los tipos vectoriales y matriciales son primitivos de primera clase con soporte nativo para
+operadores aritméticos ( + , - , * , / ) y swizzling ( .xyz , .xz , .rgb , .yx ).
+
+ Tipo               Tipo WGSL                  Bytes        Alineación   Notas de Hardware / Host
+ suax
+  float              f32                            4           4B       Flotante IEEE-754 de 32 bits
+  int                i32                            4           4B       Entero con signo de 32 bits
+  uint               u32                            4           4B       Entero sin signo de 32 bits
+  bool               bool (local) / u32        4 (buffer)       4B       Regla WGSL: bool no es host-
+                    (buffer)                                             shareable; en UserParams se
+                                                                         serializa como u32 ( 0u / 1u )
+  vec2               vec2<f32>                      8           8B       Construcción flexible: vec2(1) →
+                                                                         vec2<f32>(1.0)
+
+  vec3               vec3<f32>                     12          16 B      En StorageBuffer de atributos se
+                                                                         empaqueta en vec4<f32> (16 B) para
+                                                                         stride limpio
+  vec4               vec4<f32>                     16          16 B      1 registro vectorial completo
+  mat3               mat3x3<f32>                   48          16 B      3 columnas de vec3<f32> con stride
+                                                                         de 16 B cada una
+  mat4               mat4x4<f32>                   64          16 B      4 columnas de vec4<f32>
+
+Promoción de Literales Numéricos
+Los literales enteros ( 0 , 1 , 2 ) en expresiones con float o constructores vectoriales ( vec3(0,
+1, 0) , x * 2 ) se emiten como literales abstractos compatibles con WGSL o se promueven
+automáticamente a f32 para evitar errores tediosos de casteo al artista.
+4. Parámetros Declarativos ( param ) y Auto-Alineación a 16 Bytes
+Las sentencias param solo pueden aparecer en el nivel superior del archivo. Cumplen un doble
+propósito:
+
+1. Generan automáticamente el metadato JSON/Python para que el nodo en Blender cree los
+   sliders, selectores de color y sockets de entrada.
+2. Generan el struct UserParams en @group(0) @binding(1) (Uniform Buffer).
+Sintaxis de param
+  param <nombre> <tipo> = <valor_defecto> [<min>..<max>]
+
+Ejemplos válidos:
+
+  param freq float = 0.35 [0.01..5.0]                      // Slider flotante con rango
+  param steps int = 4      [1..16]                         // Slider entero
+  param invert bool = false                                // Checkbox en UI
+  param offset vec3 = vec3(0, 1, 0)                        // Vector XYZ en UI
+  param hot    vec3 = rgb(1.0, 0.45, 0.1)                  // Color Picker sRGB->Lineal en UI
+
+Algoritmo de Empaquetado Automático del Compilador (Disciplina de Silicio)
+El artista puede declarar los param en el orden visual que prefiera para la interfaz de Blender; el
+compilador reordena internamente la memoria en el UniformBuffer para evitar desperdicio y
+garantizar conformidad estricta con std140 /WGSL y bytemuck :
+1. Clasifica los campos en cubetas por alineación: 16B ( mat4 , vec4 , vec3 ), 8B ( vec2 ), 4B
+   ( float , int , uint , bool→u32 ).
+2. Empaquetado inteligente vec3 + escalar : Por cada vec3 (alineación 16 B, tamaño 12 B), si
+   existe un campo disponible en la cubeta de 4B , lo coloca inmediatamente después para rellenar
+   el hueco de 4 bytes sin desperdiciar memoria.
+3. Coloca los vec2 restantes y luego los escalares de 4B restantes.
+4. Añade _pad_tail hasta que el tamaño total de UserParams sea múltiplo exacto de 16 bytes.
+5. Guarda una tabla de offsets ( param_name → byte_offset ) en Rust para que al mover un slider
+   en Blender se escriban únicamente esos 4–16 bytes en VRAM vía Queue::write_buffer_with .
+5. Dominios y Sistema de Atributos (SoA)
+Cada nodo en el grafo declara un Dominio de Ejecución, el cual determina el espacio de nombres
+activo y los buffers SoA disponibles.
+5.1 Variables Globales de Simulación ( sim. , solo lectura)
+Mapeadas a @group(0) @binding(0) ( SimUniform , alineado a 16 B):
+
+    sim.time ( float ): Tiempo acumulado en segundos.
+    sim.dt ( float ): Paso de tiempo del sub-step actual (Δt).
+    sim.frame ( uint ): Número de fotograma entero.
+    sim.count ( uint ): Número total de elementos en el dominio actual.
+    sim.index ( uint ): Índice global del elemento actual ( gid.x ).
+
+5.2 Dominio de Puntos y Partículas ( pt. )
+Atributos estándar predefinidos (todos residentes en buffers SoA independientes):
+    pt.pos ( vec3 ) → attr_pos[idx].xyz (almacenado como array<vec4<f32>> )
+    pt.vel ( vec3 ) → attr_vel[idx].xyz ( array<vec4<f32>> )
+    pt.normal ( vec3 ) → attr_normal[idx].xyz ( array<vec4<f32>> )
+    pt.color ( vec3 ) → attr_color[idx].xyz ( array<vec4<f32>> )
+    pt.scale ( float ) → attr_scale[idx] ( array<f32> )
+    pt.age ( float ) → attr_age[idx] ( array<f32> )
+    pt.life ( float ) → attr_life[idx] ( array<f32> )
+    pt.id ( uint , solo lectura) → attr_id[idx] ( array<u32> )
+
+Atributos personalizados del usuario: Cualquier atributo nuevo se declara con prefijo de dominio
+al vuelo o explícitamente:
+
+  attr pt.wetness float = 0.0                // Crea o enlaza un StorageBuffer f32 llamado
+  "wetness"
+
+5.3 Dominio Volumétrico / Fluidos ( vox. )
+Para nodos de simulación tipo EmberGen sobre grillas 3D (Ping-Pong de Texture3D o Sparse Brick
+Pool):
+    vox.pos ( vec3 , solo lectura): Coordenada en espacio mundo del centro del vóxel.
+    vox.coord ( vec3 / índice 3D): Coordenada entera de celda.
+    vox.vel ( vec3 ): Campo de velocidad.
+    vox.density ( float ): Densidad de humo.
+    vox.temp ( float ): Temperatura.
+    vox.fuel ( float ): Combustible / combustión.
+
+5.4 Análisis de Acceso (Read vs. Read-Write)
+Durante el recorrido del AST, el compilador marca cada atributo usado como ReadOnly o
+ ReadWrite :
+
+   Si un atributo solo se lee ( d := len(pt.pos) ), el WGSL generado declara var<storage,
+   read> y carga el valor una sola vez a un registro local al inicio de main .
+   Si un atributo se modifica ( pt.pos += ... ), se declara var<storage, read_write> , opera
+   sobre una variable local _pt_pos durante todo el kernel (evitando múltiples lecturas/escrituras a
+   VRAM) y ejecuta una única escritura al final del shader.
+6. Biblioteca Estándar ( std ) con Tree-Shaking
+El compilador solo inyecta en el archivo WGSL final las funciones auxiliares que el AST realmente
+invoca (dead-code elimination en compilación).
+6.1 Funciones Globales Directas (Mapeo 1:1 a intrínsecos de GPU)
+ abs , min , max , clamp , mix , smoothstep , step , dot , cross , len ( length ), dist
+( distance ), normalize , reflect , pow , sqrt , floor , ceil , fract , fit(v, omin, omax,
+nmin, nmax) .
+
+6.2 Módulos Especializados
+    math. : sin , cos , tan , asin , acos , atan2 , exp , log , radians , degrees , remap .
+    noise. : noise.hash1(u uint) float / noise.hash3(u uint) vec3 (PCG32 determinista por
+    pt.id ), noise.simplex3(p vec3) float , noise.fbm3(p vec3, octaves int) float y
+    noise.curl3(p vec3) vec3 (campo libre de divergencia, ideal para humo y turbulencia fluida).
+    geo. : geo.nearby(origin vec3, radius float) — iterador especial de compilación. Solo
+   puede usarse en for other := range geo.nearby(...) . El compilador lo expande a un
+   recorrido 3×3×3 sobre las 27 celdas vecinas del Spatial Hash Grid en VRAM, comprobando
+    dist_sq <= radius * radius y excluyendo el propio índice other_idx == idx .
+
+7. Cortafuegos de Seguridad en GPU (Anti-Crash / Anti-TDR)
+Ningún error de código escrito por un artista puede colgar Windows ni cerrar Blender.
+1. Inyección Estática Anti-TDR (Límite de Iteraciones): Windows reinicia el driver gráfico
+   ( DEVICE_REMOVED ) si un Compute Shader tarda más de 2 segundos. Todo bucle for generado
+   por suax recibe automáticamente un contador de seguridad invisible (límite por defecto
+    65536u , configurable por perfil de nodo).
+2. Guarda de Frontera de Hilos: El prólogo de todo shader generado inicia obligatoriamente con
+    if (gid.x >= sim.count) { return; } .
+3. Mapa de Líneas (Source Map) + wgpu::ErrorScope : El generador mantiene un mapeo
+    wgsl_line → suax_line . La compilación del ComputePipeline se ejecuta siempre dentro
+   de device.push_error_scope(wgpu::ErrorFilter::Validation) . Si Naga reporta un error de
+   tipos, el compilador traduce el número de línea al código original del usuario, cancela el swap del
+   pipeline y mantiene corriendo el último pipeline válido mientras marca el nodo en rojo.
+
+  var _suax_guard_0: u32 = 0u;
+  loop {
+      if (_suax_guard_0 >= 65536u) { break; }
+      _suax_guard_0 += 1u;
+      // ... cuerpo del bucle del usuario ...
+  }
+
+8. Tabla de Traducción Directa (Lowering suax → WGSL)
+ Construcción en suax                            Salida WGSL Generada
+  x := vec3(0, 1, 0)                                  var x = vec3<f32>(0.0, 1.0, 0.0);
+
+  var a float = 5                                     var a: f32 = 5.0;
+
+  const K = 2.5                                       const K = 2.5;
+  if a > b { ... }                                    if (a > b) { ... }
+
+  for i := 0; i < n; i += 1 { ...                     var _g0: u32 = 0u; for (var i = 0; i < n; i +=
+ }                                                   1) { if (_g0 >= 65536u) { break; } _g0 += 1u;
+                                                     ... }
+  for cond { ... }                                    var _g0: u32 = 0u; while (cond) { if (_g0 >=
+                                                     65536u) { break; } _g0 += 1u; ... }
+
+  func f(a float) vec3 { ... }                        fn f(a: f32) -> vec3<f32> { ... }
+
+  len(v)                                              length(v)
+  fit(v, a, b, c, d)                                  suax_fit(v, a, b, c, d)
+
+  param force float = 2.0                            Campo force: f32 dentro de struct UserParams
+                                                     ( @group(0) @binding(1) )
+  pt.vel += f                                         _pt_vel += f; (con carga inicial y escritura final en
+                                                      attr_vel[idx] )
+
+  for other := range geo.nearby(p,                   Doble bucle sobre tabla spatial_cell_ranges +
+ r)                                                   spatial_sorted_indices (27 celdas)
+
+9. Gramática Formal EBNF (v0.1)
+Diseñada para implementarse en Rust mediante logos (Lexer con regla ASI) y un Pratt Parser
+(precedencia de operadores sin ambigüedad):
+
+  Program             ::= { TopDecl TERM } ;
+  TopDecl             ::= ParamDecl | AttrDecl | ConstDecl | FuncDecl | Statement ;
+
+  ParamDecl           ::= "param" IDENT Type "=" Expr [ RangeSpec ] ;
+  RangeSpec           ::= "[" Number ".." Number "]" ;
+  AttrDecl            ::= "attr" DomainAttr Type "=" Expr ;
+  ConstDecl           ::= "const" IDENT [ Type ] "=" Expr ;
+  FuncDecl            ::= "func" IDENT "(" [ ParamList ] ")" [ Type ] Block ;
+  ParamList           ::= IDENT Type { "," IDENT Type } ;
+
+  Block               ::= "{" { Statement TERM } "}" ;
+
+  Statement           ::= ShortVarDecl
+                        | VarDecl
+                        | AssignStmt
+                        | IfStmt
+                        | ForStmt
+                        | ReturnStmt
+                        | "break"
+                        | "continue"
+                        | Expr ;
+
+  ShortVarDecl        ::= IDENT ":=" Expr ;
+  VarDecl             ::= "var" IDENT Type [ "=" Expr ] ;
+  AssignStmt          ::= LValue AssignOp Expr ;
+  AssignOp            ::= "=" | "+=" | "-=" | "*=" | "/=" ;
+  LValue              ::= IDENT { "." IDENT } ;
+
+  IfStmt              ::= "if" Expr Block [ "else" ( IfStmt | Block ) ] ;
+
+  ForStmt             ::= "for" RangeClause Block
+                        | "for" ForClause Block
+                        | "for" Expr Block ;
+  RangeClause         ::= IDENT ":=" "range" CallExpr ;
+  ForClause           ::= [ ShortVarDecl | AssignStmt ] ";" [ Expr ] ";" [ AssignStmt ] ;
+
+  ReturnStmt          ::= "return" [ Expr ] ;
+
+  Expr          ::= LogicalOr ;
+  LogicalOr     ::= LogicalAnd { "||" LogicalAnd } ;
+  LogicalAnd    ::= Equality { "&&" Equality } ;
+  Equality      ::= Relational { ( "==" | "!=" ) Relational } ;
+  Relational    ::= Additive { ( "<" | "<=" | ">" | ">=" ) Additive } ;
+  Additive      ::= Multiplicative { ( "+" | "-" ) Multiplicative } ;
+  Multiplicative::= Unary { ( "*" | "/" | "%" ) Unary } ;
+  Unary         ::= ( "-" | "!" ) Unary | Postfix ;
+  Postfix       ::= Primary { "." IDENT | "(" [ ArgList ] ")" } ;
+  ArgList       ::= Expr { "," Expr } ;
+
+  Primary             ::= Number | "true" | "false" | IDENT | "(" Expr ")" ;
+  DomainAttr          ::= ( "pt" | "vox" ) "." IDENT ;
+  Type                ::= "float" | "int" | "uint" | "bool"
+                        | "vec2" | "vec3" | "vec4" | "mat3" | "mat4" ;
+  TERM                ::= ";" | NEWLINE_ASI ;
+
+10. Ejemplo End-to-End (Código de Artista → Salida WGSL Compilada)
+Entrada del usuario en el nodo (suax)
+  param freq float = 0.35 [0.01..5.0]
+  param force float = 2.50 [0.0..20.0]
+  param hot    vec3 = rgb(1.0, 0.45, 0.1)
+  param cold vec3 = rgb(0.08, 0.35, 0.95)
+  param invert bool = false
+
+  sample := pt.pos * freq + vec3(0, sim.time * 0.6, 0)
+  curl := noise.curl3(sample)
+
+  dir := 1.0
+  if invert {
+      dir = -1.0
+  }
+
+  pt.vel += curl * force * dir * sim.dt
+  pt.pos += pt.vel * sim.dt
+
+  heat := clamp(fit(len(pt.vel), 0, 8, 0, 1), 0, 1)
+  pt.color = mix(cold, hot, heat)
+
+Salida generada por engine-wrangle (WGSL optimizado)
+El compilador empaqueta freq y force dentro de los huecos de 4 bytes detrás de hot y cold
+(ahorrando 16 bytes completos en el Uniform Buffer), convierte invert a u32 y enlaza solo los 3
+buffers SoA usados:
+
+  struct SimUniform {
+      time: f32,
+      dt: f32,
+      frame: u32,
+      count: u32,
+  };
+
+  // Auto-empaquetado a 48 bytes exactos (3 bloques de 16B, 0 bytes desperdiciados
+  en vec3)
+  struct UserParams {
+      hot: vec3<f32>,    // Offset 0 (12B)
+      freq: f32,         // Offset 12 (4B) -> 16B
+      cold: vec3<f32>, // Offset 16 (12B)
+      force: f32,        // Offset 28 (4B) -> 32B
+      invert: u32,       // Offset 32 (4B) (bool -> u32 host-shareable)
+      _pad0: u32,        // Offset 36 (4B)
+      _pad1: u32,        // Offset 40 (4B)
+      _pad2: u32,        // Offset 44 (4B) -> 48B
+  };
+
+  @group(0) @binding(0) var<uniform> sim: SimUniform;
+  @group(0) @binding(1) var<uniform> params: UserParams;
+
+  // Solo se enlazan los 3 atributos detectados en el AST (ReadWrite)
+  @group(1) @binding(0) var<storage, read_write> attr_pos: array<vec4<f32>>;
+  @group(1) @binding(1) var<storage, read_write> attr_vel: array<vec4<f32>>;
+  @group(1) @binding(2) var<storage, read_write> attr_color: array<vec4<f32>>;
+
+  // --- Funciones inyectadas por Tree-Shaking ---
+  fn suax_fit(v: f32, omin: f32, omax: f32, nmin: f32, nmax: f32) -> f32 {
+      return nmin + ((v - omin) / max(omax - omin, 1e-6)) * (nmax - nmin);
+  }
+
+  fn suax_noise_curl3(p: vec3<f32>) -> vec3<f32> {
+       let e = 0.001;
+       let dx = vec3<f32>(e, 0.0, 0.0);
+       let dy = vec3<f32>(0.0, e, 0.0);
+       let dz = vec3<f32>(0.0, 0.0, e);
+       // ... derivadas parciales del potencial vectorial ...
+       return normalize(cross(p + dx, p + dy + dz)); // Ejemplo ilustrativo
+  }
+
+  @compute @workgroup_size(64)
+  fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+      let idx = gid.x;
+      if (idx >= sim.count) {
+          return;
+      }
+
+        // Carga única de VRAM a registros locales
+        var _pt_pos = attr_pos[idx].xyz;
+        var _pt_vel = attr_vel[idx].xyz;
+        var _pt_color = attr_color[idx].xyz;
+
+// El ejemplo del PDF termina aquí. Para el kernel ejecutable de esta entrega,
+// véanse crates/engine-wrangle/src/kernel.wgsl y su generador en lib.rs.

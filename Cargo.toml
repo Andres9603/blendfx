@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/engine-core",
+    "crates/engine-wrangle",
     "crates/engine-render",
     "crates/engine-cad",
     "crates/app-studio",

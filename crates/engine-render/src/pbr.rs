@@ -1,6 +1,6 @@
 use crate::GpuContext;
 use bytemuck::{Pod, Zeroable};
-use wgpu::{BindGroup, BindGroupLayout, Buffer, Device, Sampler};
+use wgpu::{BindGroup, BindGroupLayout, Buffer, Sampler};
 
 /// @group(1) @binding(0): Parámetros de Sol, Cielo IBL y Exposición (80 bytes exactos)
 #[repr(C)]
