@@ -4,7 +4,7 @@ Addon de Blender con un motor Rust/wgpu y **suax**, un lenguaje de kernels para 
 
 ## Instalar en Windows x64
 
-En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.6.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
+En Blender 4.3 o posterior abre **Editar → Preferencias → Obtener extensiones**. En el menú de la esquina superior derecha elige **Instalar desde disco**, selecciona `blendfx-0.7.0-windows-x64.zip` completo y activa **blendfx**. El ZIP incluye el puente de Python de 64 bits (`blendfx_bridge.pyd`). El cálculo necesita un adaptador compatible con wgpu.
 
 ## Probar el primer nodo
 
@@ -79,6 +79,16 @@ El nodo captura al inicio la malla evaluada, su transformación, el script, los 
 
 Cada copia admite de 2 a 250 fotogramas y hasta 64 MiB de coordenadas de claves (`12 × vértices × fotogramas` bytes). Si la malla supera ese presupuesto, el nodo indica cuántos fotogramas caben. Blender necesita memoria adicional para la malla base y el cálculo en curso.
 
+## Animar un relieve con ruido 3D
+
+Selecciona una cuadrícula subdividida y pulsa **Cargar relieve con ruido** en el nodo. Usa **Probar punto** para mostrar los tres controles. **Amplitud** regula la altura, **escala** aumenta el detalle espacial al subirla y **velocidad** determina cuánto cambia la superficie por segundo. Con velocidad cero el relieve queda fijo. Pulsa **Crear copia animada** para guardar el intervalo elegido. [Abrir el script](examples/relieve.suax) · [Descargar la escena de 48 fotogramas](examples/relieve_animado.blend)
+
+![Relieve de ruido simplex animado en Blender](docs/relieve-animado.gif)
+
+`noise.simplex3` devuelve un escalar entre −1 y 1 para una coordenada 3D. Acepta `pt.pos` o un constructor `vec3(…)`, opcionalmente multiplicado por un escalar. Por ejemplo, `noise.simplex3(pt.pos * escala)` toma una muestra en el espacio local del objeto. El ejemplo animado usa X e Y para recorrer el plano y el tiempo para recorrer la tercera dimensión del campo.
+
+El campo se repite cada 3072 unidades en cada eje de muestreo. Cada llamada evalúa cuatro esquinas en el shader. El compilador incorpora esa función únicamente cuando el script la usa y admite hasta ocho llamadas por kernel.
+
 ## Compilar para Blender
 
 Necesitas Rust (edición 2024), Python 3.11 o posterior, un entorno nativo de compilación para tu plataforma y un adaptador compatible con wgpu. Desde la raíz, compila `cargo build --locked --release -p bridge-dcc`. Para Windows nativo usa la cadena de herramientas Rust MSVC de 64 bits y Visual Studio Build Tools con C++. El empaquetador detecta la arquitectura de los DLL de Windows desde su cabecera PE y genera un ZIP en `dist/`.
@@ -99,12 +109,13 @@ echo 'pt.pos += vec3(0, 1, 0)' | cargo run -p app-studio --example suax_point
 cargo test -p engine-wrangle -p engine-render
 ```
 
-Con la extensión instalada y activada en el repositorio local predeterminado de Blender, ejecuta las pruebas de punto, malla y animación:
+Con la extensión instalada y activada en el repositorio local predeterminado de Blender, puedes ejecutar las pruebas de punto, malla, animación y ruido con estos comandos.
 
 ```sh
 blender -b --python-exit-code 1 --python tests/blender_preview.py
 blender -b --python-exit-code 1 --python tests/blender_mesh.py
 blender -b --python-exit-code 1 --python tests/blender_animation.py
+blender -b --python-exit-code 1 --python tests/blender_noise.py
 ```
 
 ## Memoria y ejecución

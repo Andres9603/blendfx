@@ -7,6 +7,7 @@ pub const MAX_PARAMS: usize = 16;
 const MAX_STATEMENTS: usize = 64;
 const MAX_EXPRESSION_DEPTH: usize = 16;
 const MAX_OPERATORS: usize = 64;
+const MAX_SIMPLEX_CALLS: usize = 8;
 
 #[derive(Logos, Debug, PartialEq, Copy, Clone)]
 #[logos(skip r"[ \t\r]+|//[^\n]*")]
@@ -70,6 +71,7 @@ struct Parser<'a> {
     lexer: logos::Lexer<'a, Token>,
     token: Option<Result<Token, ()>>,
     line: usize,
+    simplex_calls: usize,
 }
 
 impl Parser<'_> {
@@ -219,6 +221,29 @@ impl Parser<'_> {
         if self.token == Some(Ok(Token::Ident)) {
             let name = self.lexer.slice();
             self.advance();
+            if name == "noise" && self.take(Token::Dot) {
+                if self.lexer.slice() != "simplex3" || !self.take(Token::Ident) {
+                    return Err(self.error("se esperaba noise.simplex3"));
+                }
+                if self.simplex_calls == MAX_SIMPLEX_CALLS {
+                    return Err(self.error("máximo 8 llamadas a noise.simplex3 por kernel"));
+                }
+                self.simplex_calls += 1;
+                self.expect(Token::Open, "se esperaba (")?;
+                let mut coord = if self.take(Token::Pt) {
+                    self.expect(Token::Dot, "se esperaba pt.pos")?;
+                    self.expect(Token::Pos, "se esperaba pt.pos")?;
+                    String::from("pos")
+                } else {
+                    self.vector(|p| p.expression(params, reads_params, 1, depth + 1, ops))?
+                };
+                if self.take(Token::Star) {
+                    let factor = self.atom(params, reads_params, depth + 1, ops)?;
+                    coord = format!("({coord} * {factor})");
+                }
+                self.expect(Token::Close, "noise.simplex3 necesita un solo vec3")?;
+                return Ok(format!("suax_simplex3({coord})"));
+            }
             if name == "sim" && self.take(Token::Dot) {
                 let expression = match self.lexer.slice() {
                     "time" => "sim.time",
@@ -253,6 +278,25 @@ impl Parser<'_> {
             return Err(self.error("se esperaba una expresión float"));
         }
         Ok(format!("{:?}", self.number()?))
+    }
+
+    fn vector(
+        &mut self,
+        mut component: impl FnMut(&mut Self) -> Result<String, Diagnostic>,
+    ) -> Result<String, Diagnostic> {
+        self.expect(Token::Vector, "se esperaba vec3")?;
+        self.expect(Token::Open, "se esperaba (")?;
+        let x = component(self)?;
+        let vector = if self.take(Token::Comma) {
+            let y = component(self)?;
+            self.expect(Token::Comma, "vec3 necesita uno o tres componentes")?;
+            let z = component(self)?;
+            format!("vec3<f32>({x}, {y}, {z})")
+        } else {
+            format!("vec3<f32>({x})")
+        };
+        self.expect(Token::Close, "se esperaba )")?;
+        Ok(vector)
     }
 
     fn end_statement(&self) -> Result<(), Diagnostic> {
@@ -323,6 +367,7 @@ pub fn compile(source: &str) -> Result<Kernel, Diagnostic> {
         lexer: Token::lexer(source),
         token: None,
         line: 1,
+        simplex_calls: 0,
     };
     p.advance();
     let header = include_str!("kernel.wgsl");
@@ -357,18 +402,7 @@ pub fn compile(source: &str) -> Result<Kernel, Diagnostic> {
             _ => return Err(p.error("se esperaba =, += o -=")),
         };
         p.advance();
-        p.expect(Token::Vector, "se esperaba vec3")?;
-        p.expect(Token::Open, "se esperaba (")?;
-        let x = p.expression(&parameters, &mut reads_params, 1, 0, &mut 0)?;
-        let vector = if p.take(Token::Comma) {
-            let y = p.expression(&parameters, &mut reads_params, 1, 0, &mut 0)?;
-            p.expect(Token::Comma, "vec3 necesita uno o tres componentes")?;
-            let z = p.expression(&parameters, &mut reads_params, 1, 0, &mut 0)?;
-            format!("vec3<f32>({x}, {y}, {z})")
-        } else {
-            format!("vec3<f32>({x})")
-        };
-        p.expect(Token::Close, "se esperaba )")?;
+        let vector = p.vector(|p| p.expression(&parameters, &mut reads_params, 1, 0, &mut 0))?;
         let factor = if p.take(Token::Star) {
             format!(" * {}", p.atom(&parameters, &mut reads_params, 0, &mut 0)?)
         } else {
@@ -382,6 +416,9 @@ pub fn compile(source: &str) -> Result<Kernel, Diagnostic> {
         return Err(p.error("kernel vacío"));
     }
     let mut wgsl = String::new();
+    if p.simplex_calls != 0 {
+        wgsl.push_str(include_str!("simplex3.wgsl"));
+    }
     if reads_params {
         wgsl.push_str("struct UserParams {\n");
         for slot in 0..parameters.len() {
@@ -511,6 +548,54 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn simplex_validates_and_only_links_on_use() {
+        let script = "param noise float = 2\npt.pos = vec3(noise.simplex3(pt.pos * noise), noise.simplex3(vec3(0, 0, sim.time)), 0)";
+        let kernel = compile(script).unwrap();
+        let module = naga::front::wgsl::parse_str(&kernel.wgsl).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        assert_eq!(kernel.wgsl.matches("fn suax_simplex3(").count(), 1);
+        let (generated, original) = kernel.source_map[0];
+        assert_eq!(original, 2);
+        assert!(
+            kernel
+                .wgsl
+                .lines()
+                .nth(generated - 1)
+                .unwrap()
+                .contains("pos = vec3")
+        );
+        assert!(
+            !compile("param noise float = 1\npt.pos = vec3(noise)")
+                .unwrap()
+                .wgsl
+                .contains("simplex")
+        );
+        for arg in ["0", "pt.pos.x", "pt.pos, pt.pos", "vec3(1,2)", ""] {
+            assert_eq!(
+                compile(&format!("// ruido\npt.pos = vec3(noise.simplex3({arg}))"))
+                    .err()
+                    .unwrap()
+                    .line,
+                2
+            );
+        }
+        let call = "pt.pos += vec3(noise.simplex3(pt.pos))\n";
+        assert!(compile(&call.repeat(MAX_SIMPLEX_CALLS)).is_ok());
+        assert_eq!(
+            compile(&call.repeat(MAX_SIMPLEX_CALLS + 1))
+                .err()
+                .unwrap()
+                .line,
+            MAX_SIMPLEX_CALLS + 1
+        );
     }
 
     #[test]

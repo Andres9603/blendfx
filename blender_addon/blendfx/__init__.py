@@ -60,10 +60,11 @@ class SuaxPoint(bpy.types.Node):
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "source", text="")
-        example = layout.row()
+        example = layout.column(align=True)
         example.enabled = _pending is None
         example.context_pointer_set("blendfx_node", self)
         example.operator("blendfx.load_wave", icon="TEXT")
+        example.operator("blendfx.load_noise", icon="TEXT")
         layout.prop(self, "point")
         controls = layout.column()
         controls.enabled = _pending is None
@@ -343,6 +344,19 @@ class PreviewPoint(bpy.types.Operator):
         return _start_job(self, context)
 
 
+def _load_example(operator, context, filename):
+    node = getattr(context, "blendfx_node", None)
+    if _pending is not None or not isinstance(node, SuaxPoint):
+        return {"CANCELLED"}
+    path = Path(__file__).parent / "examples" / filename
+    try:
+        node.source = bpy.data.texts.load(str(path), internal=True)
+    except (OSError, RuntimeError) as exc:
+        operator.report({"ERROR"}, str(exc))
+        return {"CANCELLED"}
+    return {"FINISHED"}
+
+
 class LoadWave(bpy.types.Operator):
     bl_idname = "blendfx.load_wave"
     bl_label = "Cargar onda temporal"
@@ -350,16 +364,17 @@ class LoadWave(bpy.types.Operator):
     bl_options = {"UNDO"}
 
     def execute(self, context):
-        node = getattr(context, "blendfx_node", None)
-        if _pending is not None or not isinstance(node, SuaxPoint):
-            return {"CANCELLED"}
-        path = Path(__file__).parent / "examples" / "onda_temporal.suax"
-        try:
-            node.source = bpy.data.texts.load(str(path), internal=True)
-        except (OSError, RuntimeError) as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        return {"FINISHED"}
+        return _load_example(self, context, "onda_temporal.suax")
+
+
+class LoadNoise(bpy.types.Operator):
+    bl_idname = "blendfx.load_noise"
+    bl_label = "Cargar relieve con ruido"
+    bl_description = "Abrir el ejemplo de relieve animado con ruido simplex 3D"
+    bl_options = {"UNDO"}
+
+    def execute(self, context):
+        return _load_example(self, context, "relieve.suax")
 
 
 class BakeMesh(bpy.types.Operator):
@@ -435,7 +450,7 @@ def _draw_header(self, context):
         self.layout.template_ID(context.space_data, "node_tree", new="blendfx.new_graph")
 
 
-_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, LoadWave, BakeMesh,
+_classes = (SuaxFloat, BlendfxTree, SuaxPoint, PreviewPoint, LoadWave, LoadNoise, BakeMesh,
             BakeAnimation, CancelAnimation, CommitMesh, NewGraph)
 
 
