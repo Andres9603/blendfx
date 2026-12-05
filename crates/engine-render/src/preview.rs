@@ -1,6 +1,7 @@
 //! Previsualización explícita de un punto. Todas las llamadas corren en un worker.
 use crate::{GpuContext, budget::VramBudgeter};
 use anyhow::{Context, Result, ensure};
+use engine_wrangle::MAX_PARAMS;
 use wgpu::{BufferUsages as Usage, util::DeviceExt};
 
 #[repr(C, align(16))]
@@ -18,7 +19,13 @@ struct Pipeline {
     groups: [wgpu::BindGroup; 2],
 }
 
+// Incluye el margen del 25 % y hasta 16 escalares empaquetados.
+pub const PREVIEW_BUDGET: u64 = 160;
+
 pub struct PointPreview {
+    budget: VramBudgeter,
+    params: Option<wgpu::Buffer>,
+    uploaded: [f32; MAX_PARAMS],
     ctx: GpuContext,
     sim: wgpu::Buffer,
     point: wgpu::Buffer,
@@ -64,6 +71,9 @@ impl PointPreview {
             mapped_at_creation: false,
         });
         Ok(Self {
+            budget,
+            params: None,
+            uploaded: [0.0; MAX_PARAMS],
             ctx,
             sim,
             point,
@@ -99,16 +109,53 @@ impl PointPreview {
                     .unwrap_or_else(|| err.to_string())
             );
         }
-        let groups = [(&self.sim, 0), (&self.point, 1)].map(|(buf, group)| {
+        if kernel.reads_params && self.params.is_none() {
+            let size =
+                self.budget
+                    .reserve(MAX_PARAMS as u64, 4, device.limits().max_buffer_size)?;
+            self.params = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("suax UserParams"),
+                size,
+                usage: Usage::UNIFORM | Usage::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let sim_entry = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: self.sim.as_entire_binding(),
+        };
+        let mut globals = vec![sim_entry];
+        if kernel.reads_params {
+            globals.push(wgpu::BindGroupEntry {
+                binding: 1,
+                resource: self
+                    .params
+                    .as_ref()
+                    .context("Falta UserParams")?
+                    .as_entire_binding(),
+            });
+        }
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let group = |idx, entries| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("suax point preview"),
-                layout: &compute.get_bind_group_layout(group),
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buf.as_entire_binding(),
-                }],
+                layout: &compute.get_bind_group_layout(idx),
+                entries,
             })
-        });
+        };
+        let groups = [
+            group(0, &globals),
+            group(
+                1,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.point.as_entire_binding(),
+                }],
+            ),
+        ];
+        if let Some(err) = device.pop_error_scope().await {
+            anyhow::bail!("{err}");
+        }
         self.pipeline = Some(Pipeline {
             source: wgsl.to_owned(),
             compute,
@@ -122,6 +169,23 @@ impl PointPreview {
         kernel: &engine_wrangle::Kernel,
         xyz: [f32; 3],
     ) -> Result<[f32; 3]> {
+        let defaults: Vec<_> = kernel.parameters.iter().map(|p| p.default).collect();
+        self.run_with_parameters(kernel, xyz, &defaults).await
+    }
+
+    pub async fn run_with_parameters(
+        &mut self,
+        kernel: &engine_wrangle::Kernel,
+        xyz: [f32; 3],
+        values: &[f32],
+    ) -> Result<[f32; 3]> {
+        ensure!(
+            values.len() == kernel.parameters.len(),
+            "Número de parámetros incorrecto"
+        );
+        for (param, &value) in kernel.parameters.iter().zip(values) {
+            ensure!(param.accepts(value), "Valor inválido para {}", param.name);
+        }
         ensure!(xyz.iter().all(|v| v.is_finite()), "Posición no finita");
         self.prepare(kernel).await?;
         let p = self
@@ -129,6 +193,19 @@ impl PointPreview {
             .as_ref()
             .context("Pipeline de previsualización vacío")?;
         let ctx = &self.ctx;
+        if kernel.reads_params {
+            let buffer = self.params.as_ref().context("Falta UserParams")?;
+            for (slot, (&value, param)) in values.iter().zip(&kernel.parameters).enumerate() {
+                if value.to_bits() != self.uploaded[slot].to_bits() {
+                    let mut view = ctx
+                        .queue
+                        .write_buffer_with(buffer, param.offset as u64, 4.try_into()?)
+                        .context("Error al actualizar UserParams")?;
+                    view.copy_from_slice(bytemuck::bytes_of(&value));
+                    self.uploaded[slot] = value;
+                }
+            }
+        }
         let packed = [xyz[0], xyz[1], xyz[2], 0.0];
         ctx.queue
             .write_buffer(&self.point, 0, bytemuck::bytes_of(&packed));

@@ -34,3 +34,51 @@ evaluate()
 assert tuple(node.result) == (3, 2, 1), node.message
 assert not node.use_custom_color
 print("blendfx OK: ejecución, error en línea 2 y recuperación")
+
+# El mismo shader usa nuevos valores y conserva la selección por nombre al editar suax.
+node.source.from_string("param altura float = 1 [0..10]\npt.pos += vec3(0, 1, 0) * altura")
+evaluate()
+height = node.controls["altura"]
+assert height["value"] == 1
+ui = height.id_properties_ui("value").as_dict()
+assert (ui["min"], ui["max"]) == (0, 10)
+height["value"] = 4
+evaluate()
+assert tuple(node.result) == (1, 6, 3), node.message
+height["value"] = 20  # Simular un valor fuera de rango introducido desde Python.
+evaluate()
+assert node.use_custom_color and "altura" in node.message
+assert tuple(node.result) == (1, 6, 3)
+height["value"] = 4
+node.source.from_string("param factor float = 2\nparam altura float = 1 [0..8]\npt.pos = vec3(factor, altura, -altura)")
+evaluate()
+assert tuple(node.result) == (2, 4, -4), node.message
+assert [c.name for c in node.controls] == ["factor", "altura"]
+node.source.from_string("param altura float = -2 [-3..0]\npt.pos = vec3(altura)")
+evaluate()
+assert node.controls["altura"]["value"] == -2 and tuple(node.result) == (-2, -2, -2)
+assert [c.name for c in node.controls] == ["altura"]
+node.source.from_string("param altura float = 7 [0..2]\npt.pos = vec3(altura)")
+evaluate()
+assert "línea 1" in node.message and tuple(node.result) == (-2, -2, -2)
+node.source.from_string("pt.pos = vec3(0)")
+evaluate()
+assert not node.controls and tuple(node.result) == (0, 0, 0)
+print("blendfx OK: edición, rangos, cambio de esquema y compatibilidad sin parámetros")
+
+# Guardar y abrir el .blend invalida las referencias RNA y el motor en caché.
+import tempfile
+from pathlib import Path
+node.source.from_string("param altura float = 1 [0..10]\npt.pos += vec3(0, altura, 0)")
+evaluate()
+node.controls["altura"]["value"] = 7.5
+tree_name, node_name = node.id_data.name, node.name
+with tempfile.TemporaryDirectory() as tmp:
+    path = str(Path(tmp) / "parametros.blend")
+    assert bpy.ops.wm.save_as_mainfile(filepath=path) == {"FINISHED"}
+    assert bpy.ops.wm.open_mainfile(filepath=path) == {"FINISHED"}
+    node = bpy.data.node_groups[tree_name].nodes[node_name]
+    area = next(a for a in bpy.context.screen.areas if a.type == "NODE_EDITOR")
+    evaluate()
+    assert tuple(node.result) == (1, 9.5, 3), node.message
+print("blendfx OK: valor 7.5 recuperado desde el archivo .blend")

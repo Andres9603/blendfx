@@ -6,16 +6,17 @@ Addon de Blender con un motor Rust/wgpu y **suax**, un lenguaje de kernels para 
 
 1. Instala el ZIP de tu plataforma desde **Preferencias → Obtener extensiones → menú → Instalar desde disco** en Blender 4.3 o posterior.
 2. Cambia un área al editor de nodos **blendfx** y pulsa **Nuevo** en la cabecera. También puedes buscar **Crear grafo blendfx** con F3 desde un editor de nodos.
-3. El grafo incluye **suax · Punto**. Deja el punto inicial en el origen y pulsa **Probar punto**. El ejemplo suma una unidad en Y y devuelve (0, 1, 0).
+3. El grafo incluye **suax · Punto**. Deja el punto inicial en el origen y pulsa **Probar punto**. El ejemplo suma una unidad en Y y devuelve (0, 1, 0). Aparece el deslizador **altura**. Cámbialo a 4 y vuelve a pulsar **Probar punto** para obtener (0, 4, 0).
 4. Abre el bloque de texto del nodo en el editor de texto de Blender. Edita el kernel y vuelve a probar.
 
 ```go
-// Desplazar un punto y ajustar su altura
-pt.pos += vec3(1, 2, 3)
-pt.pos -= vec3(0, 0, 1)
+param altura float = 1 [0..10]
+pt.pos += vec3(0, 1, 0) * altura
 ```
 
-Esta versión admite asignaciones `=`, `+=` y `-=` sobre `pt.pos`, constructores `vec3` con uno o tres literales finitos, comentarios de línea y sentencias separadas por salto de línea o punto y coma. Una prueba despacha un kernel WGSL sobre un punto y devuelve su posición al nodo. Los errores de sintaxis indican la línea y conservan el último resultado. Los parámetros, otros atributos, los grafos de simulación y los dominios volumétricos pertenecen a fases posteriores.
+En esta entrega puedes declarar hasta 16 parámetros `float` antes de las operaciones. Cada declaración admite un valor inicial finito y un intervalo inclusivo opcional. Al pulsar **Probar punto**, el nodo genera los controles en orden de declaración. Un parámetro sin rango aparece como campo numérico. Puedes usar sus nombres dentro de `vec3(…)` o como factor del vector. El nodo admite `=`, `+=` y `-=` sobre `pt.pos`, constructores de uno o tres componentes, comentarios de línea y sentencias separadas por salto de línea o punto y coma.
+
+Los valores se guardan en el nodo. Tras editar el script, el nodo conserva por nombre los ajustes compatibles con el nuevo rango; adopta el nuevo valor inicial si un ajuste ya queda fuera de rango. Un script o valor inválido conserva el último resultado válido. Los grafos de simulación y el dominio volumétrico pertenecen a fases posteriores.
 
 ## Compilar para Blender
 
@@ -41,9 +42,9 @@ Con la extensión instalada y activada en el repositorio local predeterminado de
 
 ## Memoria y ejecución
 
-Rust compila y ejecuta en un worker. Un timer de Blender recoge el resultado en el hilo principal. La vista previa reutiliza dispositivo, buffers y pipeline para el mismo WGSL. El kernel enlaza solo el uniforme y la posición, verifica el índice y escribe la posición una vez. El lenguaje de esta entrega admite hasta 4096 bytes y 64 sentencias de coste fijo.
+Rust compila y ejecuta en un worker. Un timer de Blender recoge el resultado en el hilo principal. La vista previa reutiliza dispositivo, buffers y pipeline para el mismo WGSL. Al ajustar un control, el motor reutiliza el script compilado y actualiza los escalares modificados en escrituras de 4 bytes. El kernel enlaza `UserParams` en el grupo 0, binding 1, cuando lee un parámetro. Usa un uniforme de simulación y un buffer de posición, verifica el índice y escribe la posición una vez. El lenguaje de esta entrega admite hasta 4096 bytes y 64 sentencias de coste fijo.
 
-El presupuesto comprueba productos, límites del dispositivo y consumo acumulado antes de asignar los buffers de datos. Para la vista previa se permiten 48 bytes de 64 configurados. Los megabuffers del visor tienen un presupuesto separado de 256 MiB. Son presupuestos lógicos de esos conjuntos de buffers. Medir la VRAM libre del sistema y contabilizar texturas, recursos internos del driver y solvers queda pendiente.
+El presupuesto comprueba productos, límites del dispositivo y consumo acumulado antes de asignar los buffers de datos. La vista previa reserva 48 bytes para simulación, posición y lectura. Al usar parámetros por primera vez reserva otros 64 bytes para el uniforme, dentro de un presupuesto configurado de 160 bytes. Los megabuffers del visor tienen un presupuesto separado de 256 MiB. Son presupuestos lógicos de esos conjuntos de buffers. Medir la VRAM libre del sistema y contabilizar texturas, recursos internos del driver y solvers queda pendiente.
 
 La arquitectura objetivo y la especificación completa de suax se encuentran en [Arquitectura de blendfx](docs/ARQUITECTURA_v0.1.txt) y [suax v0.1](docs/SUAX_SPEC_v0.1.txt).
 

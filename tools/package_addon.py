@@ -1,6 +1,7 @@
 """Empaqueta el puente compilado para la plataforma actual en una extensión Blender."""
 import argparse
 import platform
+import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -16,9 +17,10 @@ def main():
     os_name = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}[system]
     target = f"{os_name}-{arch}"
     addon = ROOT / "blender_addon" / "blendfx"
-    output = ROOT / "dist" / f"blendfx-0.1.0-{target}.zip"
-    output.parent.mkdir(exist_ok=True)
     manifest = (addon / "blender_manifest.toml").read_text()
+    version = tomllib.loads(manifest)["version"]
+    output = ROOT / "dist" / f"blendfx-{version}-{target}.zip"
+    output.parent.mkdir(exist_ok=True)
     with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("blender_manifest.toml", manifest + f'\nplatforms = ["{target}"]\n')
         archive.write(addon / "__init__.py", "__init__.py")

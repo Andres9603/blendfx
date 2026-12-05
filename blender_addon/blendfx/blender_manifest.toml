@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blendfx"
-version = "0.1.0"
+version = "0.2.0"
 name = "blendfx"
 tagline = "Prueba kernels suax sobre puntos con Rust y wgpu"
 maintainer = "Andres9603"

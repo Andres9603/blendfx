@@ -3,11 +3,26 @@ use logos::Logos;
 use std::fmt::Write;
 
 pub const MAX_BYTES: usize = 4096;
+pub const MAX_PARAMS: usize = 16;
 const MAX_STATEMENTS: usize = 64;
 
 #[derive(Logos, Debug, PartialEq, Copy, Clone)]
 #[logos(skip r"[ \t\r]+|//[^\n]*")]
 enum Token {
+    #[token("param")]
+    Param,
+    #[token("float")]
+    Float,
+    #[token("[")]
+    LeftBracket,
+    #[token("]")]
+    RightBracket,
+    #[token("..")]
+    Range,
+    #[token("*")]
+    Star,
+    #[regex(r"[a-zA-Z_][a-zA-Z_0-9]*")]
+    Ident,
     #[token("pt")]
     Pt,
     #[token(".")]
@@ -82,7 +97,7 @@ impl Parser<'_> {
         }
     }
 
-    fn component(&mut self) -> Result<f32, Diagnostic> {
+    fn number(&mut self) -> Result<f32, Diagnostic> {
         let negative = self.take(Token::Minus);
         if self.token != Some(Ok(Token::Number)) {
             return Err(self.error("se esperaba un número"));
@@ -97,10 +112,93 @@ impl Parser<'_> {
         self.advance();
         Ok(if negative { -value } else { value })
     }
+
+    fn parameter(&mut self, params: &[Parameter]) -> Result<Parameter, Diagnostic> {
+        if params.len() == MAX_PARAMS {
+            return Err(self.error("máximo 16 parámetros"));
+        }
+        if self.token != Some(Ok(Token::Ident)) {
+            return Err(self.error("se esperaba el nombre del parámetro"));
+        }
+        let name = self.lexer.slice().to_owned();
+        if params.iter().any(|p| p.name == name) {
+            return Err(self.error("nombre de parámetro duplicado"));
+        }
+        self.advance();
+        self.expect(Token::Float, "se esperaba float")?;
+        self.expect(Token::Set, "se esperaba =")?;
+        let default = self.number()?;
+        let range = if self.take(Token::LeftBracket) {
+            let min = self.number()?;
+            self.expect(Token::Range, "se esperaba ..")?;
+            let max = self.number()?;
+            self.expect(Token::RightBracket, "se esperaba ]")?;
+            if min > max || default < min || default > max {
+                return Err(self.error("rango inválido o valor por defecto fuera del rango"));
+            }
+            Some((min, max))
+        } else {
+            None
+        };
+        Ok(Parameter {
+            name,
+            default,
+            range,
+            offset: params.len() * size_of::<f32>(),
+        })
+    }
+
+    fn scalar(
+        &mut self,
+        params: &[Parameter],
+        reads_params: &mut bool,
+    ) -> Result<String, Diagnostic> {
+        let sign = if self.take(Token::Minus) { "-" } else { "" };
+        if self.token == Some(Ok(Token::Ident)) {
+            let name = self.lexer.slice();
+            let slot = params
+                .iter()
+                .position(|p| p.name == name)
+                .ok_or_else(|| self.error("parámetro sin declarar"))?;
+            self.advance();
+            *reads_params = true;
+            return Ok(format!("{sign}user.p{slot}"));
+        }
+        if self.token != Some(Ok(Token::Number)) {
+            return Err(self.error("se esperaba un número o un parámetro float"));
+        }
+        Ok(format!("{sign}{:?}", self.number()?))
+    }
+
+    fn end_statement(&self) -> Result<(), Diagnostic> {
+        if matches!(self.token, None | Some(Ok(Token::Newline | Token::Semi))) {
+            Ok(())
+        } else {
+            Err(self.error("se esperaba fin de sentencia"))
+        }
+    }
+}
+
+pub struct Parameter {
+    pub name: String,
+    pub default: f32,
+    pub range: Option<(f32, f32)>,
+    pub offset: usize,
+}
+
+impl Parameter {
+    pub fn accepts(&self, value: f32) -> bool {
+        value.is_finite()
+            && self
+                .range
+                .is_none_or(|(min, max)| (min..=max).contains(&value))
+    }
 }
 
 pub struct Kernel {
     pub wgsl: String,
+    pub parameters: Vec<Parameter>,
+    pub reads_params: bool,
     /// (línea WGSL, línea suax), numeradas desde uno.
     pub source_map: Vec<(usize, usize)>,
 }
@@ -143,13 +241,22 @@ pub fn compile(source: &str) -> Result<Kernel, Diagnostic> {
     };
     p.advance();
     let header = include_str!("kernel.wgsl");
-    let mut wgsl = String::from(header);
-    let first_line = header.lines().count() + 1;
+    let mut body = String::new();
+    let mut parameters = Vec::new();
+    let mut reads_params = false;
     let mut source_map = Vec::new();
     loop {
         while p.take(Token::Newline) || p.take(Token::Semi) {}
         if p.token.is_none() {
             break;
+        }
+        if p.take(Token::Param) {
+            if !source_map.is_empty() {
+                return Err(p.error("declara los parámetros antes de las operaciones"));
+            }
+            parameters.push(p.parameter(&parameters)?);
+            p.end_statement()?;
+            continue;
         }
         let line = p.line;
         if source_map.len() == MAX_STATEMENTS {
@@ -167,26 +274,49 @@ pub fn compile(source: &str) -> Result<Kernel, Diagnostic> {
         p.advance();
         p.expect(Token::Vector, "se esperaba vec3")?;
         p.expect(Token::Open, "se esperaba (")?;
-        let x = p.component()?;
+        let x = p.scalar(&parameters, &mut reads_params)?;
         let (y, z) = if p.take(Token::Comma) {
-            let y = p.component()?;
+            let y = p.scalar(&parameters, &mut reads_params)?;
             p.expect(Token::Comma, "vec3 necesita uno o tres componentes")?;
-            (y, p.component()?)
+            (y, p.scalar(&parameters, &mut reads_params)?)
         } else {
-            (x, x)
+            (x.clone(), x.clone())
         };
         p.expect(Token::Close, "se esperaba )")?;
-        if !matches!(p.token, None | Some(Ok(Token::Newline | Token::Semi))) {
-            return Err(p.error("se esperaba fin de sentencia"));
-        }
-        source_map.push((first_line + source_map.len(), line));
-        writeln!(wgsl, "    pos {op} vec3<f32>({x:?}, {y:?}, {z:?});").unwrap();
+        let factor = if p.take(Token::Star) {
+            format!(" * {}", p.scalar(&parameters, &mut reads_params)?)
+        } else {
+            String::new()
+        };
+        p.end_statement()?;
+        source_map.push((source_map.len(), line));
+        writeln!(body, "    pos {op} vec3<f32>({x}, {y}, {z}){factor};").unwrap();
     }
     if source_map.is_empty() {
         return Err(p.error("kernel vacío"));
     }
+    let mut wgsl = String::new();
+    if reads_params {
+        wgsl.push_str("struct UserParams {\n");
+        for slot in 0..parameters.len() {
+            let align = if slot == 0 { "@align(16) " } else { "" };
+            writeln!(wgsl, "    {align}p{slot}: f32,").unwrap();
+        }
+        wgsl.push_str("}\n@group(0) @binding(1) var<uniform> user: UserParams;\n");
+    }
+    wgsl.push_str(header);
+    let first_line = wgsl.lines().count() + 1;
+    for (generated, _) in &mut source_map {
+        *generated += first_line;
+    }
+    wgsl.push_str(&body);
     wgsl.push_str("    attr_pos[gid.x] = vec4<f32>(pos, packed.w);\n}\n");
-    Ok(Kernel { wgsl, source_map })
+    Ok(Kernel {
+        wgsl,
+        source_map,
+        parameters,
+        reads_params,
+    })
 }
 
 #[cfg(test)]
@@ -213,6 +343,71 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn float_layout_matches_wgsl_and_defaults_do_not_specialize_the_shader() {
+        let declarations: String = (0..5)
+            .map(|i| format!("param peso{i} float = 1 [-2..3]\n"))
+            .collect();
+        let script = declarations + "pt.pos += vec3(-peso0, peso2, peso4) * peso3";
+        let k = compile(&script).unwrap();
+        assert!(k.reads_params);
+        assert_eq!(
+            k.parameters.iter().map(|p| p.offset).collect::<Vec<_>>(),
+            [0, 4, 8, 12, 16]
+        );
+        let module = naga::front::wgsl::parse_str(&k.wgsl).unwrap();
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        let ty = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("UserParams"))
+            .unwrap()
+            .1;
+        match &ty.inner {
+            naga::TypeInner::Struct { members, span } => {
+                assert_eq!(*span, 32);
+                for (m, p) in members.iter().zip(&k.parameters) {
+                    assert_eq!(m.offset as usize, p.offset);
+                }
+            }
+            _ => panic!("UserParams debe ser un struct"),
+        }
+        assert_eq!(k.source_map[0].1, 6);
+        assert_eq!(
+            k.wgsl,
+            compile(&script.replace("= 1", "= -2")).unwrap().wgsl
+        );
+        let unused = compile("param peso float = 4; pt.pos = vec3(0)").unwrap();
+        assert!(!unused.reads_params && !unused.wgsl.contains("UserParams"));
+    }
+
+    #[test]
+    fn rejects_invalid_parameter_declarations_and_references() {
+        for src in [
+            "param v float = 9 [1..3]",
+            "param v float = 1 [2..0]",
+            "param v float = 1e999",
+            "param v float = 0; param v float = 1",
+            "param v int = 2",
+            "param v float = 1 [0.1.2]",
+        ] {
+            assert!(
+                compile(&format!("{src}\npt.pos = vec3(0)")).is_err(),
+                "{src}"
+            );
+        }
+        assert!(compile("pt.pos = vec3(missing)").is_err());
+        let many: String = (0..=MAX_PARAMS)
+            .map(|i| format!("param p{i} float = 0\n"))
+            .collect();
+        assert!(compile(&(many + "pt.pos = vec3(0)")).is_err());
+    }
+
     #[test]
     fn rejects_unsupported_and_excessive_work() {
         for s in [
