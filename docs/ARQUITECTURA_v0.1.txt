@@ -1,0 +1,215 @@
+ESPECIFICACIÓN MAESTRA DE ARQUITECTURA · RUST + WGPU + BLENDER
+Proyecto blendfx
+Motor GPU Procedural y Volumétrico en Tiempo Real para Blender (Inspirado en Houdini y EmberGen)
+
+   Propósito de este documento: Contexto técnico completo para iniciar la construcción de
+   blendfx en una nueva sesión limpia. Actúa como equipo senior de ingeniería gráfica y sistemas
+   de bajo nivel (Rust, wgpu , compiladores y arquitectura GPU). Todas las decisiones aquí descritas
+   ya fueron evaluadas y acordadas; no retrocedas hacia enfoques descartados salvo que detectes un
+   bloqueo real de hardware o API.
+
+1. Visión del Proyecto y Principio Rector
+Construir un motor híbrido de geometría procedural programable (estilo Houdini SOP/POP +
+nodos de código) y simulación volumétrica en tiempo real (estilo EmberGen) integrado en
+Blender como un Add-on nativo de alto rendimiento, respaldado por un núcleo en Rust + wgpu
+(Vulkan / DX12 / Metal).
+Prioridad Absoluta: Disciplina de Silicio y Estabilidad Total
+1. Rendimiento sin concesiones: Todo el diseño ataca el Memory Wall (ancho de banda VRAM y
+   latencia del bus PCIe). Los datos de simulación viven 100% residentes en VRAM entre nodos;
+   jamás se hacen viajes GPU → CPU → GPU innecesarios durante el ajuste interactivo.
+2. Uso inteligente de la GPU: Diseño orientado a datos (Structure of Arrays, SoA), alineación
+   estricta a 16 bytes verificada en compilación ( #[repr(C)] , bytemuck , const assert ), uso de
+   memoria compartida SRAM ( var<workgroup> ) para reducciones, ordenamiento (Radix Sort) y
+   solvers con halo, y transferencias Zero-Copy ( Queue::write_buffer_with , foreach_get +
+   NumPy).
+3. Cero crashes en Blender: Ningún error de sintaxis, bucle infinito, desbordamiento de memoria o
+   pánico de Rust puede colgar Windows ni cerrar el proceso de Blender. La seguridad y el
+   aislamiento de fallos son requisitos de primer nivel, no detalles secundarios.
+4. Identidad propia y compatibilidad legal: No es un clon de Houdini ni de VEX. Usa licencia dual
+   MIT / Apache-2.0 (compatible con GPLv3 de Blender) y un lenguaje propio de kernels
+   (suax) sin copiar APIs ni nombres heredados propietarios.
+
+2. Decisiones de Arquitectura Consolidadas (Qué SÍ y Qué NO)
+ Área                       Decisión Aprobada                              Alternativa Descartada y Motivo
+ Integración en             Espacio de nodos propio                        Fork C++ de Geometry Nodes:
+ Blender                    ( bpy.types.NodeTree ) compilado como          Mantenimiento inviable en cada versión
+                            librería nativa .pyd ( PyO3 + maturin ).       de Blender y choque entre el evaluador
+                            Interopera con Geometry Nodes mediante         CPU de GN y la ejecución en VRAM
+                            datablocks nativos ( PointCloud , Mesh ,       (cuello de botella PCIe).
+                             Volume /OpenVDB) consumidos vía
+                             Object Info .
+
+ Lenguaje de los            suax: DSL propio para kernels SPMD         Python en nodos: 500×–5,000× más
+ Nodos de Código            con estética minimalista tipo Go ( := , sin    lento si es interpretado; compilar
+                             ; , for ... range , param                     Python dinámico a GPU es una
+                            declarativo) que transpile en < 2 ms desde     pesadilla de ingeniería. Rust completo
+                            Rust directamente a WGSL puro (compilado       ( rustc ): Compilación lenta, fricción
+                            por Naga/ wgpu ). Impacto en rendimiento       de borrow checker para artistas y
+                            GPU: 0.0%.                                     binarios enormes.
+ Edición de                 Arquitectura Dual-Backend: GPU                 Forzar creación/destrucción arbitraria
+ Topología Dinámica         Compute (WGSL) para atributos,                 de polígonos dentro de shaders GPU o
+ (Fase futura)              deformación, partículas y fluidos; Cranelift   interpretar árboles AST en tiempo real.
+                            JIT + Rayon en CPU únicamente para
+                            nodos de topología dinámica
+                            ( addpoint / addprim /booleanas).
+ Visualización en           Previsualización residente en VRAM             Volcar grillas volumétricas de 2563 o
+ Tiempo Real                mediante wgpu                                  millones de puntos por el bus PCIe a
+                            ( bpy.types.RenderEngine con                   Blender en cada fotograma de prueba.
+                            composición en viewport de Blender,
+                            evolucionando a Zero-Copy en VRAM vía
+                             VK_KHR_external_memory_win32 /
+                            DX12 Shared Handles). Exportación a
+                            OpenVDB ( .vdb ) solo en hilo asíncrono al
+                            pulsar Bake.
+
+3. Stack Tecnológico y Estructura del Workspace
+  blendfx/ (Cargo Workspace — Rust 2021/2024)
+  ├── crates/
+  │ ├── engine-core/        # Tipos alineados a 16B, matemáticas (glam), Reverse-Z,
+  VRAM Budgeter
+  │ ├── engine-wrangle/ # Compilador suax -> WGSL (logos, Pratt Parser, AST,
+  Auto-16B, Anti-TDR)
+  │ ├── engine-sim/         # Motor SoA en VRAM, GPU Spatial Hash + Radix Sort,
+  Fluid Solver Euleriano
+  │ ├── engine-render/      # Contexto wgpu, GPU Timestamp Profiler, Raymarcher
+  volumétrico, Visor GPU-Driven
+  │ ├── bridge-dcc/         # PyO3 + NumPy Zero-Copy + Panic Firewall -> genera
+  blendfx_bridge.pyd para Blender
+  │ └── app-studio/         # Cliente nativo winit (fuera de Blender) para perfilar
+  solvers a 120+ FPS
+  ├── blender_addon/        # Add-on Python delgado: NodeTree, UI dinámica desde
+  `param`, timers, RenderEngine
+  └── docs/
+      └── SUAX_SPEC_v0.1.txt
+
+Dependencias clave: wgpu (Naga incluido), glam , bytemuck , logos , pyo3 , numpy , winit ,
+pollster , anyhow , log .
+
+4. Arquitectura de Datos en VRAM (Structure of Arrays, SoA)
+Nunca se almacenan puntos como estructuras monolíticas (AoS). Cada atributo de geometría es un
+wgpu::Buffer ( STORAGE ) contiguo e independiente en VRAM:
+
+   Atributos de puntos ( pt. ): attr_pos , attr_vel , attr_normal y attr_color en
+    array<vec4<f32>> (los vec3 se empaquetan en vec4 para stride limpio de 16 bytes; el canal
+    .w se preserva libre para flags/masa). attr_scale , attr_age , attr_life en array<f32> ;
+    attr_id en array<u32> (persistente, solo lectura). Los atributos personalizados ( attr
+   pt.wetness float = 0.0 ) se crean dinámicamente como buffers independientes.
+   Topología (cuando aplique): Adyacencia en formato CSR (Compressed Sparse Row:
+    topo_csr_offsets , topo_csr_indices ).
+   Enlace mínimo por AST: El compilador determina qué atributos son ReadOnly , cuáles
+    ReadWrite y cuáles no se tocan. El BindGroup del nodo enlaza solo los buffers usados, carga
+   cada atributo a un registro local una sola vez al entrar a cs_main , opera en registros y ejecuta
+   una sola escritura a VRAM al salir.
+   Flujo entre nodos: Conectar 10 nodos en el grafo pasa únicamente identificadores/handles de
+   buffers en VRAM (Ping-Pong cuando un shader lee y escribe vecinos). Cero copias de memoria
+   en el host.
+5. Lenguaje de Kernels: suax (Resumen Operativo v0.1)
+Estética visual inspirada en Go, adaptada a matemáticas 3D y silicio GPU:
+
+   Sintaxis limpia: Sin ; (inserción automática ASI en el lexer, llave { en la misma línea), :=
+   mutable por defecto, var , const , func (sin recursión), if sin paréntesis, un único bucle for
+   ( for i := 0; i < n; i += 1 , for cond , for other := range geo.nearby(...) ).
+   Lo que NO se copia de Go: Cero mayúsculas exportadas (todo en minúsculas: noise.curl3 ,
+    math.sin ), operadores nativos y swizzling en vec2 / vec3 / vec4 / mat3 / mat4 , cero memoria
+   dinámica ( make , append , nil , *T ).
+   Parámetros declarativos ( param ): Generan automáticamente la UI del nodo en Blender y el
+    UniformBuffer ( UserParams ) en @group(0) @binding(1) . El compilador reordena
+   internamente los campos para rellenar los huecos de 4 bytes tras cada vec3 con escalares
+   ( float / int / uint / bool→u32 ), añade padding final a múltiplo de 16B y mantiene una tabla
+    nombre → byte_offset para actualizar solo los bytes modificados al mover un slider.
+   Tree-Shaking de std : Solo inyecta en el WGSL final las funciones de noise. , math. o geo.
+   realmente invocadas.
+
+  param freq float = 0.35 [0.01..5.0]
+  param force float = 2.50 [0.0..20.0]
+  param hot vec3 = rgb(1.0, 0.45, 0.1)
+  param cold vec3 = rgb(0.08, 0.35, 0.95)
+
+  sample := pt.pos * freq + vec3(0, sim.time * 0.6, 0)
+  curl := noise.curl3(sample)
+
+  pt.vel += curl * force * sim.dt
+  pt.pos += pt.vel * sim.dt
+
+  heat := clamp(fit(len(pt.vel), 0, 8, 0, 1), 0, 1)
+  pt.color = mix(cold, hot, heat)
+
+6. Subsistemas de Simulación Avanzada en GPU ( engine-sim )
+A. Aceleración Espacial GPU ( geo.nearby / Colisiones / SPH / XPBD)
+Para evitar complejidad O(N2) al buscar partículas vecinas:
+1. Asignación de cada punto a una celda espacial (Spatial Hash o código Morton 3D).
+2. GPU Radix Sort en Compute Shaders con histogramas y prefijos (prefix sum) en memoria
+   compartida var<workgroup> .
+3. Construcción de tabla de rangos (start, end) por celda en VRAM.
+4. for other := range geo.nearby(pt.pos, radius) se compila a un recorrido acotado sobre
+   las 27 celdas adyacentes en O(1), filtrando dist_sq <= radius * radius y other_idx != idx .
+
+B. Solver Volumétrico Estilo EmberGen (Fluidos, Humo y Fuego)
+1. Campos residentes en VRAM en Ping-Pong: Velocity ( Rgba16Float ), Density/Temp/Fuel
+   ( Rgba16Float ), Pressure/Divergence ( R16Float ), evolucionando desde Texture3D densa a
+   un Sparse Brick Pool (8 × 8 × 8 vóxeles) para no gastar VRAM en espacio vacío.
+2. Etapas por sub-step en Compute Shaders: Inyección de emisores (mallas/partículas),
+   advección de segundo orden (MacCormack / BFECC), confinamiento de vorticidad y flotabilidad
+   térmica (personalizable con nodos suax en dominio vox. ), y proyección de presión (∇2p = ∇
+   · u) con Jacobi Red-Black / Multigrid V-Cycle usando carga con halo en var<workgroup> .
+3. Visualización y Caché: Raymarcher volumétrico directo en engine-render durante el diseño;
+   volcado asíncrono a archivos OpenVDB ( .vdb ) solo en Bake.
+7. Los 5 Cortafuegos Obligatorios de Seguridad (Ingeniería Anti-Crash)
+1. Panic Firewall en FFI ( bridge-dcc ): Cada función expuesta con #[pyfunction] se envuelve
+   en std::panic::catch_unwind . Cualquier pánico en Rust se traduce a una PyRuntimeError
+   limpia que marca el nodo en rojo; jamás atraviesa FFI ni cierra Blender.
+2. Inyección Estática Anti-TDR ( engine-wrangle ): Para impedir que un bucle infinito del usuario
+   dispare el timeout de 2 segundos de Windows ( DEVICE_REMOVED ), todo for generado en WGSL
+   incluye un contador invisible de seguridad ( if (_suax_guard >= 65536u) { break; } ) y el
+   prólogo verifica siempre if (gid.x >= sim.count) { return; } .
+3. Aislamiento de Compilación ( wgpu::ErrorScope ): Toda creación de ComputePipeline para
+   código de usuario se ejecuta dentro de device.push_error_scope(ErrorFilter::Validation) .
+   El compilador mantiene un Source Map ( wgsl_line → suax_line ) para reportar errores
+   exactos y conserva el último pipeline válido sin dañar el wgpu::Device .
+4. Aislamiento del Hilo Principal de Blender: Rust compila y simula en segundo plano; la
+   sincronización con bpy ocurre exclusivamente mediante canales lock-free y callbacks ligeros en
+    bpy.app.timers sobre el hilo principal para evitar corrupción de RNA/DNA.
+5. Instantáneas en Frontera + Presupuestador VRAM: Nunca se retienen punteros crudos a
+   mallas de Blender (que se invalidan con Ctrl+Z ). Se copian al vuelo con foreach_get hacia
+   memoria gestionada por Rust. Antes de asignar cualquier buffer o grilla 3D, un VramBudgeter
+   verifica el consumo acumulado y rechaza asignaciones que excedan el 75% de la VRAM
+   disponible.
+8. Telemetría y Perfilado Obligatorio
+   GPU Profiler ( TIMESTAMP_QUERY ): Anillo asíncrono de 3 buffers de lectura ( Maintain::Poll ,
+   cero bloqueos en el hilo de render) que mide en milisegundos reales cada Compute Pass
+   ( Wrangle , RadixSort , Advection , Pressure , Raymarch ).
+   Desarrollo desacoplado primero en app-studio : Cada solver y el compilador se prueban,
+   depuran y perfilan primero en app-studio (ejecutable nativo sin el overhead de reiniciar Blender)
+   y se conectan a Blender una vez validados en rendimiento y seguridad.
+
+9. Hoja de Ruta por Fases para Construir el Proyecto
+ Fase              Alcance y Entregables Técnicos
+ Fase 0            Cimientos del Workspace y Cortafuegos: Crear el Cargo workspace, GpuContext (con
+                   TIMESTAMP_QUERY y ErrorScope helper), VramBudgeter y GpuProfiler asíncrono.
+
+ Fase 1            Compilador engine-wrangle (MVP suax → WGSL): Lexer con logos + regla ASI,
+                   Pratt Parser, AST, analizador de atributos Read / ReadWrite , auto-empaquetado de
+                   UserParams a 16B, inyección anti-TDR, Source Map y tests unitarios validando la salida con
+                   naga en CPU.
+
+ Fase 2            Motor SoA ( engine-sim ) + Banco de Pruebas ( app-studio ): Gestor de tablas SoA en
+                   VRAM, compilación en vivo de scripts suax ejecutándose sobre 1,000,000+ puntos a 60–
+                   120 FPS y telemetría de milisegundos en ventana.
+ Fase 3            Puente Blindado ( bridge-dcc ) + Add-on de Blender: PyO3 + Panic Firewall + NumPy
+                   Zero-Copy, bpy.types.NodeTree con generación automática de sliders desde param ,
+                   sincronización con PointCloud / Mesh e interoperabilidad con Geometry Nodes.
+ Fase 4            Aceleración Espacial en GPU: Spatial Hash Grid + GPU Radix Sort en var<workgroup> +
+                   soporte completo de geo.nearby en suax (colisiones, fuerzas entre partículas,
+                   granulares/XPBD).
+ Fase 5            Solver Volumétrico Estilo EmberGen + Viewport: Simulación Euleriana en VRAM (Ping-Pong
+                   / Sparse Brick Pool), dominio vox. en suax, raymarcher volumétrico en tiempo real y
+                   exportación asíncrona a OpenVDB ( .vdb ).
+
+10. Instrucción de Arranque para el Nuevo Chat
+Al adjuntar este documento en tu nueva sesión, acompaña el archivo con la siguiente instrucción:
+
+  Lee este documento maestro de arquitectura y adopta el rol de equipo senior de
+  ingeniería gráfica y sistemas en Rust/wgpu. Prioriza siempre el rendimiento
+  extremo, la disciplina de memoria en VRAM/SRAM y la seguridad anti-crash.
+  Comencemos paso a paso por la Fase 0 (estructura del workspace, GpuContext seguro
+  con ErrorScope, VramBudgeter y GpuProfiler) antes de pasar a engine-wrangle.

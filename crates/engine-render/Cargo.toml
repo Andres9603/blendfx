@@ -11,3 +11,4 @@ log.workspace = true
 anyhow.workspace = true
 gltf.workspace = true
 glam.workspace = true
+engine-wrangle = { path = "../engine-wrangle" }

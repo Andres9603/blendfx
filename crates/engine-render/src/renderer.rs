@@ -106,7 +106,7 @@ impl Renderer {
                 force_fallback_adapter: false,
             })
             .await
-            .expect("No se encontró una GPU compatible con Vulkan/DX12/Metal");
+            .ok_or_else(|| anyhow::anyhow!("No se encontró una GPU compatible con Vulkan/DX12/Metal"))?;
 
         let ctx = GpuContext::new(&adapter).await?;
         let surface_caps = surface.get_capabilities(&adapter);
@@ -132,7 +132,7 @@ impl Renderer {
         let attachments =
             FramebufferAttachments::new(&ctx.device, surface_config.width, surface_config.height);
         let mega_buffers =
-            SceneMegaBuffers::new(&ctx.device, max_vertices, max_indices, max_instances);
+            SceneMegaBuffers::try_new(&ctx.device, max_vertices, max_indices, max_instances, 256 << 20)?;
         let profiler = GpuProfiler::new(&ctx.device, &ctx.queue, ctx.supports_timestamp_query);
 
         let camera_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -501,7 +501,7 @@ impl Renderer {
             self.ctx
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Aether_MainFrame_Encoder"),
+                    label: Some("blendfx_MainFrame_Encoder"),
                 });
 
         // PASO A: Frustum Culling de Cámara Principal (SRAM Compactado)
@@ -519,7 +519,7 @@ impl Renderer {
             cpass.set_pipeline(&self.cull_pipeline);
             cpass.set_bind_group(0, &self.cam_cull_frustum_bg, &[]);
             cpass.set_bind_group(1, &self.cam_cull_work_bg, &[]);
-            let workgroups = (self.mega_buffers.instance_count + WORKGROUP_SIZE - 1) / WORKGROUP_SIZE;
+            let workgroups = self.mega_buffers.instance_count.div_ceil(WORKGROUP_SIZE);
             if workgroups > 0 {
                 cpass.dispatch_workgroups(workgroups, 1, 1);
             }

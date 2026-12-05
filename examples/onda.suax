@@ -1,0 +1,5 @@
+// Onda en altura sobre el eje X local. La fase se expresa en radianes.
+param amplitud float = 0.5 [0..3]
+param frecuencia float = 2 [0..12]
+param fase float = 0 [-6.283185..6.283185]
+pt.pos += vec3(0, 0, math.sin(pt.pos.x * frecuencia + fase)) * amplitud

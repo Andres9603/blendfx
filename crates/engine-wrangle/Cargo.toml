@@ -1,0 +1,10 @@
+[package]
+name = "engine-wrangle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+logos = "0.15"
+thiserror.workspace = true
+
+naga = { version = "24", features = ["wgsl-in"] }

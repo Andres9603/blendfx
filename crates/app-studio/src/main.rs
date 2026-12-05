@@ -138,7 +138,7 @@ impl StudioHost {
         if (now - self.last_title_update).as_secs_f32() >= 0.5 {
             self.last_title_update = now;
             self.window.set_title(&format!(
-                "Aether Engine | GPU: {:.2}ms (CullCam: {:.2}ms | CullCSM: {:.2}ms | CSM: {:.2}ms | PBR: {:.2}ms)",
+                "blendfx | GPU: {:.2}ms (CullCam: {:.2}ms | CullCSM: {:.2}ms | CSM: {:.2}ms | PBR: {:.2}ms)",
                 timings.total_gpu_ms,
                 timings.cull_camera_ms,
                 timings.cull_csm_ms,
@@ -158,7 +158,7 @@ impl ApplicationHandler for StudioApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.host.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("Aether Engine — Sprint 1")
+                .with_title("blendfx — Sprint 1")
                 .with_inner_size(PhysicalSize::new(1600, 900));
             let window = Arc::new(event_loop.create_window(attrs).expect("Error creando ventana"));
             self.host = Some(StudioHost::init(window).expect("Error iniciando Renderer"));

@@ -396,7 +396,7 @@ impl CsmShadowSystem {
             }
         }
 
-        let workgroups = (instance_count + 63) / 64;
+        let workgroups = instance_count.div_ceil(64);
         if workgroups == 0 {
             return;
         }
@@ -429,8 +429,7 @@ impl CsmShadowSystem {
             (Q_CSM3_START, Q_CSM3_END),
         ];
 
-        for i in 0..CSM_CASCADE_COUNT {
-            let (qs, qe) = query_pairs[i];
+        for (i, (qs, qe)) in query_pairs.into_iter().enumerate() {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("CSM_Cascade_DepthPass"),
                 color_attachments: &[],

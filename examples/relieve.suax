@@ -1,0 +1,5 @@
+// La cuadrícula recorre en el tiempo un campo de ruido tridimensional.
+param amplitud float = 0.55 [0..3]
+param escala float = 0.85 [0.05..8]
+param velocidad float = 0.6 [-3..3]
+pt.pos += vec3(0, 0, noise.simplex3(vec3(pt.pos.x * escala, pt.pos.y * escala, sim.time * velocidad))) * amplitud
